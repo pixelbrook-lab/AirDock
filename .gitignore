@@ -1,5 +1,6 @@
 # Build & packaging outputs
 /target/
+/release/
 *.ipk
 *.zip
 *.tar.gz

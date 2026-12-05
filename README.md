@@ -16,6 +16,29 @@
 - **阶段 2**：打通 `uhttpd` 同源流式上传、1–2 GB 大 IPA 全链路与 `INCREASED_MEMORY_LIMIT` 自动开启。
 - **阶段 3**：集成 Cryptex / Personalized DDI 挂载与纯 Rust TXM `brk #0xf00d` 远程 JIT 引擎。
 
+## 快速使用（OpenWrt / iStoreOS x86_64）
+
+```sh
+# 安装独立单二进制 IPK（零 Python 依赖，零 glibc .so）
+opkg install ./luci-app-airdock_0.4.0-1_x86_64.ipk
+
+# 首次拉取 iOS 26.4+ / 27 Cryptex 开发者镜像（约 17.2 MiB，也可在 Web 界面一键拉取）
+airdock ddi-fetch --ddi-dir /opt/airdock/data/ddi
+
+# 命令行直接触发远程 TXM JIT（或通过 Web / iPad 快捷指令 POST /api/jit/launch）
+airdock jit-launch <bundle-id>
+```
+
+### iPad 快捷指令一键无感开 JIT
+
+1. 在 AirDock 页面展开 **远程 JIT 与 iPad 快捷指令**，点击 **生成 / 重置快捷指令令牌**；
+2. 在 iPad **快捷指令** 中新建指令并添加 **获取 URL 内容**：
+   - URL：`http://<软路由IP>:8787/api/jit/launch`
+   - 方法：`POST`
+   - 请求头：`X-Jit-Token: <你的令牌>`、`Content-Type: application/json`
+   - 请求体（JSON）：`{"bundle_id": "<应用 Bundle ID>"}`
+3. 添加到 iPad 主屏幕即可点击图标直接唤醒应用并完成远程 TXM JIT 握手与分离（仅允许家中局域网或 WireGuard 来源 IP）。
+
 ## 合规与发行边界
 
 - 本仓库源码采用 **MIT** 许可证公开发布。

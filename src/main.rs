@@ -9,6 +9,8 @@
 //!   airdock profile-remove <uuid> [--phone ip:port]    备份后移除设备上的描述文件
 //!   airdock profile-restore <file> [--phone ip:port]   恢复已备份的描述文件
 //!   airdock profile-cleanup-restore <dir> [--phone ip:port]
+//!   airdock jit-launch <bundle-id> [--phone ip:port] [--ddi-dir dir] [--timeout secs]
+//!   airdock ddi-fetch [--ddi-dir dir]
 //!   airdock serve [--bind ip:port] [--pin PIN] [--dir dir] [--phone ip:port]
 //!   airdock version
 
@@ -23,6 +25,7 @@ mod daemon;
 mod device_lock;
 mod env;
 mod events;
+mod jit;
 mod manager;
 mod phone;
 mod profile;
@@ -39,8 +42,8 @@ use phone::dbg;
 
 const PAIRING_FILE: &str = "rp-pairing.plist";
 
-const USAGE: &str = "usage: airdock <daemon|phone|pair-usb|login|apps|renew|profile-remove|\
-                     profile-restore|profile-cleanup-restore|serve|version> [options]";
+const USAGE: &str = "usage: airdock <daemon|phone|pair-usb|login|apps|renew|jit-launch|ddi-fetch|\
+                     profile-remove|profile-restore|profile-cleanup-restore|serve|version> [options]";
 
 /// `profile-remove` 备份移除前描述文件的目录（兼容原目录名）。
 const SAVED_DIR: &str = "profili-salvati";
@@ -458,6 +461,40 @@ async fn async_main() -> Result<(), String> {
             let mut link=open_phone(phone_addr(opt("--phone"))?,&mut |_|{}).await?;
             let count=profile_cleanup::restore_batch(&mut link,Path::new(batch)).await?;
             println!("Restored {count} backed-up profiles; device readback verified.");
+            Ok(())
+        }
+        "jit-launch" => {
+            let bundle_id = args
+                .first()
+                .filter(|s| !s.starts_with("--"))
+                .cloned()
+                .ok_or("usage: airdock jit-launch <bundle-id> [--phone ip:port] [--ddi-dir dir] [--timeout secs]")?;
+            let ddi_dir = opt("--ddi-dir")
+                .map(PathBuf::from)
+                .or_else(|| env::var("DDI_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("ddi"));
+            let timeout_secs = opt("--timeout")
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(30);
+            let req = jit::JitLaunchRequest {
+                bundle_id,
+                phone_override: phone_addr(opt("--phone"))?,
+                ddi_dir,
+                disable_memory_limit: !flag("--no-disable-mem"),
+                timeout_secs,
+                kill_existing: !flag("--no-kill"),
+            };
+            let res = jit::launch_and_enable_jit(req, Vec::new()).await?;
+            println!("{}", serde_json::to_string_pretty(&res).map_err(dbg)?);
+            Ok(())
+        }
+        "ddi-fetch" => {
+            let ddi_dir = opt("--ddi-dir")
+                .map(PathBuf::from)
+                .or_else(|| env::var("DDI_DIR").map(PathBuf::from))
+                .unwrap_or_else(|| PathBuf::from("ddi"));
+            let res = jit::fetch_cryptex_ddi(&ddi_dir).await?;
+            println!("{}", serde_json::to_string_pretty(&res).map_err(dbg)?);
             Ok(())
         }
         _ => Err(USAGE.into()),

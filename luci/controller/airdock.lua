@@ -26,7 +26,7 @@ function proxy(...)
         ['/api/manager/backups/clock-confirm'] = true,
         ['/api/manager/records-delete'] = true, ['/api/manager/settings'] = true,
         ['/api/manager/ack'] = true, ['/api/network/scan'] = true, ['/api/network/select'] = true,
-        ['/api/jit/launch'] = true
+        ['/api/jit/launch'] = true, ['/api/jit/ddi-fetch'] = true, ['/api/jit/token'] = true
     }
     local function fail(code, text)
         http.status(code)
@@ -89,13 +89,14 @@ function proxy(...)
         end
     end
     if not local_address then return fail(503, '监听地址必须属于软路由本机') end
+    local timeout = (path == '/api/jit/launch' or path == '/api/jit/ddi-fetch') and 120 or 25
     local code, response, buffer, sock = require('luci.httpclient').request_raw(
         'http://' .. bind .. ':' .. tostring(port) .. path,
         {
             method = method,
             body = body,
             depth = 0,
-            rcvtimeo = 25,
+            rcvtimeo = timeout,
             headers = {
                 Authorization = 'Basic ' .. nixio.bin.b64encode('luci:' .. credentials.web_pin),
                 ['Content-Type'] = 'application/json',

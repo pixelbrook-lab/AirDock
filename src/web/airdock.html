@@ -73,6 +73,7 @@
     border: 1px solid var(--line); background: var(--card); color: var(--text);
   }
   button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button.mini { padding: 5px 10px; font-size: .86rem; border-radius: 8px; flex: 0 0 auto; }
   input[type=file] { display:block; width:100%; font:inherit; color:var(--muted); padding:4px; }
   input[type=file]::file-selector-button { font:inherit; font-weight:600; padding:10px 14px; margin-right:12px; border:1px solid var(--accent); border-radius:10px; background:var(--accent); color:var(--accent-text); cursor:pointer; }
   input[type=file]:focus-visible { outline:2px solid var(--accent); outline-offset:4px; border-radius:10px; }
@@ -175,10 +176,23 @@ summary { cursor:pointer; color:var(--muted); font-weight:600; }
     </div>
     <p class="muted" id="renew-hint" style="margin:8px 0 0"></p>
     <div class="banner" id="renew-feedback" role="status" hidden></div>
+    <div class="banner" id="jit-feedback" role="status" hidden></div>
     <div id="job" hidden>
       <div class="banner" id="job-status"></div>
       <pre class="log" id="job-log"></pre>
     </div>
+    <details class="advanced"><summary>远程 JIT 与 iPad 快捷指令</summary>
+      <p class="muted" id="jit-ddi-status">正在读取开发者镜像状态…</p>
+      <div class="row">
+        <button id="btn-jit-ddi" type="button">拉取开发者镜像（约 17 MB）</button>
+        <button id="btn-jit-token" type="button">生成 / 重置快捷指令令牌</button>
+      </div>
+      <div id="jit-token-box" class="banner good" hidden>
+        <div id="jit-token-text"></div>
+        <pre class="log" id="jit-shortcut-guide"></pre>
+      </div>
+      <p class="muted">在 iPad 快捷指令中添加「获取 URL 内容」→ 方法选 POST、请求头填 <code>X-Jit-Token</code>、请求体选 JSON 填 <code>bundle_id</code>，即可点击桌面图标自动无感启用远程 TXM JIT（仅限家中局域网或 WireGuard）。</p>
+    </details>
   <div class="renew-settings">
  <h2>自动续期 <span class="pill ok" id="auto-state">已启用</span></h2>
  <p class="muted" id="auto-policy">正在读取后台设置…</p>
@@ -368,15 +382,32 @@ function render(s) {
   // App
   const ul = $("apps");
   ul.replaceChildren();
+  const canJit = p.reachable === true && !s.busy;
   s.apps.forEach((a) => {
     const pct = Math.max(4, Math.min(100, Math.round((Math.max(a.days, 0) / 7) * 100)));
     const bar = div("bar", span(""));
     bar.firstChild.style.width = pct + "%";
+    const head = div("row", div("app-name grow", document.createTextNode(a.label)));
+    if (a.bundle) {
+      const jitBtn = document.createElement("button");
+      jitBtn.type = "button";
+      jitBtn.className = "mini";
+      jitBtn.textContent = "启动 JIT";
+      jitBtn.disabled = !canJit;
+      jitBtn.onclick = () => launchJit(a.bundle, a.label);
+      head.append(jitBtn);
+    }
     ul.append(li(a.level,
-      div("app-name", document.createTextNode(a.label)),
+      head,
       div("muted", span(days(a.days), "when"), document.createTextNode(" · " + a.expires.slice(0, 10))),
       bar));
   });
+  const jit = s.jit || {};
+  $("jit-ddi-status").textContent =
+    (jit.ddi_ready ? "开发者镜像（Cryptex DDI）已就绪" : "尚未缓存开发者镜像（iPadOS 26.4+ / 27 首次挂载需先拉取）") +
+    " · 快捷指令令牌" + (jit.token_configured ? "已配置" : "未生成");
+  $("btn-jit-ddi").disabled = !!s.busy;
+  $("btn-jit-token").disabled = !!s.busy;
   const empty = $("apps-empty");
   if (!s.account.present) { empty.textContent = "登录 Apple 账户后查看应用。"; empty.hidden = false; }
   else if (p.reachable === false) { empty.textContent = "设备不可连接，暂时无法读取应用。"; empty.hidden = false; }
@@ -500,6 +531,43 @@ async function startRenew(mode) {
 }
 $("btn-due").onclick = () => startRenew("due");
 $("btn-all").onclick = () => startRenew("now");
+async function launchJit(bundleId, label) {
+  banner("jit-feedback", `正在为 ${label || bundleId} 建立远程 TXM JIT 握手，请保持设备解锁…`, "");
+  try {
+    const r = await api("/api/jit/launch", { bundle_id: bundleId });
+    banner("jit-feedback", r.jit?.message || `已为 ${label || bundleId} 启用远程 JIT`, "good");
+  } catch (e) {
+    banner("jit-feedback", e.message, "bad");
+  }
+  await refresh();
+}
+$("btn-jit-ddi").onclick = async () => {
+  $("btn-jit-ddi").disabled = true;
+  banner("jit-feedback", "正在拉取 iOS/iPadOS Cryptex 开发者镜像（约 17 MB）…", "");
+  try {
+    const r = await api("/api/jit/ddi-fetch", {});
+    const mb = ((r.ddi?.total_bytes || 0) / 1048576).toFixed(1);
+    banner("jit-feedback", `开发者镜像已就绪（${r.ddi?.files || 0} 个文件 · ${mb} MB）。`, "good");
+  } catch (e) {
+    banner("jit-feedback", e.message, "bad");
+  }
+  await refresh();
+};
+$("btn-jit-token").onclick = async () => {
+  if (!confirm("生成新令牌将立即使旧的 iPad 快捷指令令牌失效，是否继续？")) return;
+  try {
+    const r = await api("/api/jit/token", {});
+    const ep = r.endpoint || (location.origin + "/api/jit/launch");
+    const firstBundle = (state?.apps && state.apps[0]?.bundle) || "com.example.app";
+    $("jit-token-text").textContent = "新令牌仅本次显示，请立即复制到 iPad 快捷指令：";
+    $("jit-shortcut-guide").textContent =
+      `URL: ${ep}\nMethod: POST\nHeader: X-Jit-Token: ${r.jit_token}\nHeader: Content-Type: application/json\nBody: {"bundle_id": "${firstBundle}"}`;
+    $("jit-token-box").hidden = false;
+  } catch (e) {
+    banner("jit-feedback", e.message, "bad");
+  }
+  await refresh();
+};
 $("btn-change").onclick = () => { showForm = true; if (state) render(state); $("apple-id").focus(); };
 $("show-pw").onchange = (e) => { $("apple-pw").type = e.target.checked ? "text" : "password"; };
 

@@ -216,6 +216,33 @@ pub fn load_daemon_config(
     })
 }
 
+/// 读取或更新 `/etc/airdock/credentials.json` 中的 `jit_token`（保持原有 `web_pin` 与 `0600` 权限）。
+pub fn save_jit_token(token: &str) -> Result<PathBuf, String> {
+    let target = if Path::new("/etc/airdock").is_dir() || !Path::new("/etc/altkeeper/credentials.json").is_file() {
+        PathBuf::from("/etc/airdock/credentials.json")
+    } else {
+        PathBuf::from("/etc/altkeeper/credentials.json")
+    };
+    let mut creds: CredentialsFile = fs::read_to_string(&target)
+        .ok()
+        .or_else(|| fs::read_to_string("/etc/altkeeper/credentials.json").ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    creds.jit_token = Some(token.to_string());
+    atomic_write_json(&target, &creds)?;
+    Ok(target)
+}
+
+/// 生成 32 字节（64 位十六进制）密码学随机令牌（读取 `/dev/urandom`）。
+pub fn generate_random_token() -> Result<String, String> {
+    use std::io::Read;
+    let mut buf = [0u8; 32];
+    let mut f = File::open("/dev/urandom").map_err(|e| format!("open /dev/urandom: {e}"))?;
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("read /dev/urandom: {e}"))?;
+    Ok(hex::encode(buf))
+}
+
 pub fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

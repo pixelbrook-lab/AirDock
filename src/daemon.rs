@@ -6,6 +6,7 @@
 //! - 完整支持 Apple 2FA 登录、事件驱动自动续签、无线 IPA 队列、描述文件备份与 WireGuard 设备发现；
 //! - 预置 `PUT /api/ipa/jobs/{id}/chunks` 原生二进制流式分片通道（绑定一次性 Upload Ticket）。
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,7 +15,7 @@ use std::time::Duration;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State},
+    extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -25,8 +26,10 @@ use serde_json::{Value, json};
 
 use crate::adi_local::LocalAdiMachine;
 use crate::apple::{self, TfaChannel};
-use crate::config::{DaemonConfig, acquire_singleton_lock, now_f64, now_secs};
+use crate::config::{DaemonConfig, acquire_singleton_lock, generate_random_token, now_f64, now_secs, save_jit_token};
 use crate::events::RouterEvents;
+use crate::jit::{self, JitLaunchRequest};
+use crate::phone::ConnectOptions;
 use crate::queue::{InstallQueue, QueueError};
 use crate::scheduler::PresenceScheduler;
 use crate::PAIRING_FILE;
@@ -48,6 +51,9 @@ struct DaemonState {
     tfa: Arc<TfaChannel>,
     login_busy: AtomicBool,
     login: Mutex<LoginState>,
+    jit_token: Mutex<Option<String>>,
+    jit_busy: AtomicBool,
+    jit_last: Mutex<Option<Value>>,
 }
 
 pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
@@ -105,6 +111,9 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
         tfa: Arc::new(TfaChannel::default()),
         login_busy: AtomicBool::new(false),
         login: Mutex::new(LoginState::default()),
+        jit_token: Mutex::new(cfg.jit_token.clone()),
+        jit_busy: AtomicBool::new(false),
+        jit_last: Mutex::new(None),
     });
 
     let stream_router = Router::new()
@@ -127,6 +136,9 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
         .route("/api/automation/run", post(handle_automation_run))
         .route("/api/manager/{*tail}", post(handle_manager_action))
         .route("/api/network/{*tail}", post(handle_network_action))
+        .route("/api/jit/launch", post(handle_jit_launch))
+        .route("/api/jit/ddi-fetch", post(handle_jit_ddi_fetch))
+        .route("/api/jit/token", post(handle_jit_token))
         .merge(stream_router)
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
         .with_state(state.clone());
@@ -135,11 +147,12 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
         .await
         .map_err(|e| format!("failed to bind {}: {e}", cfg.bind))?;
     println!(
-        "AirDock {} listening on http://{} (data: {}, local-adi: {})",
+        "AirDock {} listening on http://{} (data: {}, local-adi: {}, ddi-ready: {})",
         env!("CARGO_PKG_VERSION"),
         cfg.bind,
         cfg.data_dir.display(),
-        adi.is_some()
+        adi.is_some(),
+        jit::is_cryptex_ddi_ready(&cfg.ddi_dir)
     );
 
     let shutdown = async move {
@@ -161,10 +174,42 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
         }
     };
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown)
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await
+    .map_err(|e| format!("server error: {e}"))
+}
+
+fn is_private_or_vpn_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || (o[0] == 100 && (o[1] & 0xc0) == 64) // RFC 6598 CGNAT / VPN
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_vpn_ip(IpAddr::V4(v4));
+            }
+            let seg0 = v6.segments()[0];
+            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+fn const_time_eq(a: &str, b: &str) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let ba = a.as_bytes().get(i).copied().unwrap_or(0);
+        let bb = b.as_bytes().get(i).copied().unwrap_or(0);
+        diff |= (ba ^ bb) as usize;
+    }
+    diff == 0
 }
 
 fn extract_stream_chunk_job_id(path: &str) -> Option<&str> {
@@ -186,6 +231,17 @@ async fn auth_guard(State(st): State<Arc<DaemonState>>, req: Request, next: Next
         None
     };
 
+    let jit_token_hdr = if req.method() == Method::POST && req.uri().path() == "/api/jit/launch" {
+        req.headers()
+            .get("x-jit-token")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    } else {
+        None
+    };
+
     if let Some(job_id) = stream_job_id {
         // 二进制流式分片走绑定单次 Job 的一次性 Upload Ticket，无需暴露 Basic 密码至反代流
         let ticket = req
@@ -197,6 +253,36 @@ async fn auth_guard(State(st): State<Arc<DaemonState>>, req: Request, next: Next
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": "上传凭据无效或已过期"})),
+            )
+                .into_response();
+        }
+    } else if let Some(provided) = jit_token_hdr {
+        // iPad 快捷指令免密直连模式：仅允许内网/WireGuard 源 IP 且常时间校验 16+ 位独立令牌
+        let peer_ok = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ci| is_private_or_vpn_ip(ci.0.ip()));
+        if !peer_ok {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"error": "JIT 令牌仅允许内网或 WireGuard VPN 访问"})),
+            )
+                .into_response();
+        }
+        let expected = st
+            .jit_token
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let valid = expected
+            .as_deref()
+            .filter(|t| t.len() >= 16)
+            .is_some_and(|t| const_time_eq(&provided, t));
+        if !valid {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error": "JIT 令牌无效或尚未在路由器生成"})),
             )
                 .into_response();
         }
@@ -357,10 +443,23 @@ async fn handle_state(State(st): State<Arc<DaemonState>>) -> Json<Value> {
     let login_phase = if asking { "needs_code" } else { login_snap.phase };
 
     let activity_busy = st.queue.activity_lock.try_lock().is_err();
+    let jit_running = st.jit_busy.load(Ordering::SeqCst);
     let busy = st.login_busy.load(Ordering::SeqCst)
+        || jit_running
         || manager.get("busy").and_then(Value::as_bool).unwrap_or(false)
         || st.scheduler.is_busy()
         || activity_busy;
+    let jit_token_configured = st
+        .jit_token
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .is_some_and(|t| t.len() >= 16);
+    let jit_last = st
+        .jit_last
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
 
     Json(json!({
         "now": now_u64,
@@ -384,9 +483,20 @@ async fn handle_state(State(st): State<Arc<DaemonState>>) -> Json<Value> {
         "automation": automation,
         "manager": manager,
         "network": network,
+        "jit": {
+            "available": true,
+            "ddi_ready": jit::is_cryptex_ddi_ready(&st.cfg.ddi_dir),
+            "ddi_dir": st.cfg.ddi_dir.join("cryptex").to_string_lossy(),
+            "token_configured": jit_token_configured,
+            "running": jit_running,
+            "last": jit_last,
+            "endpoint": format!("http://{}/api/jit/launch", st.cfg.bind),
+        },
         "capabilities": {
             "stream_upload": true,
             "increased_memory_limit": true,
+            "remote_jit": true,
+            "txm_jit": true,
             "local_adi": st.adi.is_some(),
             "single_binary": true,
         },
@@ -478,6 +588,226 @@ async fn handle_network_action(
         Ok(val) => (StatusCode::OK, Json(json!({"ok": true, "automation": val}))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.message}))),
     }
+}
+
+#[derive(Deserialize)]
+struct JitLaunchBody {
+    bundle_id: String,
+    #[serde(default)]
+    device_id: Option<String>,
+    #[serde(default)]
+    phone: Option<String>,
+    #[serde(default = "yes")]
+    disable_memory_limit: bool,
+    #[serde(default = "default_jit_timeout")]
+    timeout_secs: u64,
+    #[serde(default = "yes")]
+    kill_existing: bool,
+}
+
+fn default_jit_timeout() -> u64 {
+    30
+}
+
+fn collect_jit_targets(
+    st: &DaemonState,
+    device_id: Option<&str>,
+) -> (String, String, Vec<(SocketAddr, ConnectOptions)>) {
+    let devices = st.queue.devices_snapshot();
+    let wanted_id = device_id
+        .map(str::to_string)
+        .or_else(|| st.queue.default_device_id());
+    let chosen = wanted_id
+        .as_deref()
+        .and_then(|id| devices.iter().find(|d| d.id == id))
+        .or_else(|| devices.first());
+
+    let mut targets = Vec::new();
+    let mut dev_id = String::new();
+    let mut dev_name = "已配对设备".to_string();
+
+    if let Some(row) = chosen {
+        dev_id = row.id.clone();
+        dev_name = row.display_name();
+        let opts = ConnectOptions {
+            pairing_file: row.pairing.clone(),
+            expected_udid: if row.udid.is_empty() {
+                None
+            } else {
+                Some(row.udid.clone())
+            },
+            strict_target: true,
+        };
+        for a in &row.addresses {
+            if let Ok(sock) = a.parse::<SocketAddr>() {
+                targets.push((sock, opts.clone()));
+            }
+        }
+    }
+    if targets.is_empty() {
+        if let Ok(sock) = st.queue.device_address().parse::<SocketAddr>() {
+            targets.push((sock, ConnectOptions::default()));
+        } else if let Some(sock) = st.cfg.phone {
+            targets.push((sock, ConnectOptions::default()));
+        }
+    }
+    (dev_id, dev_name, targets)
+}
+
+async fn handle_jit_launch(
+    State(st): State<Arc<DaemonState>>,
+    Json(body): Json<JitLaunchBody>,
+) -> (StatusCode, Json<Value>) {
+    let bundle_id = body.bundle_id.trim().to_string();
+    if let Err(e) = jit::validate_bundle_id(&bundle_id) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": e})));
+    }
+    let phone_override = match body.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => match s.parse::<SocketAddr>() {
+            Ok(sock) => Some(sock),
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error": "设备地址格式无效（应为 IP:端口）"})),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let Ok(_activity_guard) = st.queue.activity_lock.clone().try_lock_owned() else {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "设备正在执行安装或续签任务，请稍后再启动 JIT"})),
+        );
+    };
+    if st
+        .jit_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "已有远程 JIT 握手正在进行，请稍候"})),
+        );
+    }
+
+    struct BusyReset(Arc<DaemonState>);
+    impl Drop for BusyReset {
+        fn drop(&mut self) {
+            self.0.jit_busy.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = BusyReset(st.clone());
+
+    let (dev_id, dev_name, targets) = collect_jit_targets(&st, body.device_id.as_deref());
+    let req = JitLaunchRequest {
+        bundle_id: bundle_id.clone(),
+        phone_override,
+        ddi_dir: st.cfg.ddi_dir.clone(),
+        disable_memory_limit: body.disable_memory_limit,
+        timeout_secs: body.timeout_secs,
+        kill_existing: body.kill_existing,
+    };
+
+    let rt_handle = tokio::runtime::Handle::current();
+    let jit_res = tokio::task::spawn_blocking(move || {
+        rt_handle.block_on(jit::launch_and_enable_jit(req, targets))
+    })
+    .await
+    .unwrap_or_else(|_| Err("远程 JIT 执行线程异常退出".to_string()));
+    match jit_res {
+        Ok(res) => {
+            let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
+            *st.jit_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+                "ok": true,
+                "time": now_secs(),
+                "bundle_id": res.bundle_id,
+                "message": res.message,
+                "pid": res.pid,
+                "pages": res.pages_prepared,
+                "elapsed_ms": res.elapsed_ms,
+            }));
+            st.queue.record_activity(
+                &dev_id,
+                &dev_name,
+                true,
+                &format!("远程 JIT · {}", res.bundle_id),
+                None,
+                None,
+            );
+            (StatusCode::OK, Json(json!({"ok": true, "jit": val})))
+        }
+        Err(err) => {
+            *st.jit_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
+                "ok": false,
+                "time": now_secs(),
+                "bundle_id": bundle_id,
+                "message": err,
+            }));
+            st.queue.record_activity(
+                &dev_id,
+                &dev_name,
+                false,
+                &format!("远程 JIT · {bundle_id}"),
+                Some("jit_launch_failed"),
+                Some(&err),
+            );
+            (StatusCode::BAD_GATEWAY, Json(json!({"error": err})))
+        }
+    }
+}
+
+async fn handle_jit_ddi_fetch(State(st): State<Arc<DaemonState>>) -> (StatusCode, Json<Value>) {
+    if st
+        .jit_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "远程 JIT 操作正在执行，请稍后再拉取镜像"})),
+        );
+    }
+    struct BusyReset(Arc<DaemonState>);
+    impl Drop for BusyReset {
+        fn drop(&mut self) {
+            self.0.jit_busy.store(false, Ordering::SeqCst);
+        }
+    }
+    let _reset = BusyReset(st.clone());
+
+    match jit::fetch_cryptex_ddi(&st.cfg.ddi_dir).await {
+        Ok(res) => (StatusCode::OK, Json(json!({"ok": true, "ddi": res}))),
+        Err(err) => (StatusCode::BAD_GATEWAY, Json(json!({"error": err}))),
+    }
+}
+
+async fn handle_jit_token(State(st): State<Arc<DaemonState>>) -> (StatusCode, Json<Value>) {
+    let token = match generate_random_token() {
+        Ok(t) => t,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("生成随机令牌失败: {e}")})),
+            );
+        }
+    };
+    if let Err(e) = save_jit_token(&token) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": format!("保存 JIT 令牌失败: {e}")})),
+        );
+    }
+    *st.jit_token.lock().unwrap_or_else(|e| e.into_inner()) = Some(token.clone());
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": true,
+            "jit_token": token,
+            "endpoint": format!("http://{}/api/jit/launch", st.cfg.bind),
+        })),
+    )
 }
 
 #[derive(Deserialize)]
@@ -653,18 +983,13 @@ fn basic_password_ok(headers: &HeaderMap, pin: &str) -> bool {
         return false;
     };
     let password = text.split_once(':').map(|(_, p)| p).unwrap_or(&text);
-    let mut diff = password.len() ^ pin.len();
-    for i in 0..password.len().max(pin.len()) {
-        let a = password.as_bytes().get(i).copied().unwrap_or(0);
-        let b = pin.as_bytes().get(i).copied().unwrap_or(0);
-        diff |= (a ^ b) as usize;
-    }
-    diff == 0
+    const_time_eq(password, pin)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::extract_stream_chunk_job_id;
+    use super::{const_time_eq, extract_stream_chunk_job_id, is_private_or_vpn_ip};
+    use std::net::IpAddr;
 
     #[test]
     fn stream_chunk_job_id_accepts_direct_and_uhttpd_prefix() {
@@ -679,5 +1004,15 @@ mod tests {
         );
         assert_eq!(extract_stream_chunk_job_id("/api/ipa/jobs/a/b/chunks"), None);
         assert_eq!(extract_stream_chunk_job_id("/api/manager/chunk"), None);
+    }
+
+    #[test]
+    fn jit_token_ip_guard_allows_lan_wg_and_blocks_public() {
+        assert!(is_private_or_vpn_ip("192.168.31.191".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_vpn_ip("10.66.66.4".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_vpn_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_private_or_vpn_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
+        assert!(const_time_eq("secret-token-1234", "secret-token-1234"));
+        assert!(!const_time_eq("secret-token-1234", "secret-token-1235"));
     }
 }

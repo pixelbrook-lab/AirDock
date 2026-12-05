@@ -1,6 +1,6 @@
 [package]
 name = "airdock"
-version = "0.4.0-dev"
+version = "0.4.0"
 edition = "2021"
 description = "Lightweight single-binary iOS sideloading, wireless auto-renewal, and remote TXM JIT manager for OpenWrt / iStoreOS routers"
 license = "MIT"
@@ -22,6 +22,11 @@ idevice = { version = "0.1.68", default-features = false, features = [
   "installation_proxy",
   "afc",
   "usbmuxd",
+  "cryptexd",
+  "mobile_image_mounter",
+  "dvt",
+  "debug_proxy",
+  "heartbeat",
 ] }
 isideload = { version = "0.3.17", default-features = false, features = [
   "install",

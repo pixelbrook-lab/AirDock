@@ -83,11 +83,6 @@ impl ConnectOptions {
     }
 }
 
-/// 通过已保存的远程配对文件经 Wi-Fi / WireGuard 连接 iOS 设备（兼容 CLI 环境变量）。
-pub async fn connect(addr: SocketAddr, pairing_path: &str) -> Result<PhoneLink, String> {
-    connect_with(addr, pairing_path, &ConnectOptions::from_env()).await
-}
-
 /// 通过显式 `ConnectOptions` 连接指定 iOS 设备（线程安全，供单二进制进程内调度使用）。
 pub async fn connect_with(
     addr: SocketAddr,

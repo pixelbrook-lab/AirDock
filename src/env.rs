@@ -10,13 +10,6 @@ pub fn var(name: &str) -> Option<String> {
     ])
 }
 
-/// 只要任一兼容前缀下存在该环境变量（即便值为空）即返回 true。
-pub fn is_set(name: &str) -> bool {
-    std::env::var_os(format!("AIRDOCK_{name}")).is_some()
-        || std::env::var_os(format!("ALTKEEPER_{name}")).is_some()
-        || std::env::var_os(format!("ALTREFRESH_{name}")).is_some()
-}
-
 fn pick_many<const N: usize>(candidates: [Option<String>; N]) -> Option<String> {
     candidates.into_iter().flatten().find(|v| !v.is_empty())
 }
