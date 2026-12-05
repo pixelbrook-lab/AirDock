@@ -1,0 +1,31 @@
+# AirDock
+
+轻量级、纯 Rust 静态单二进制的 OpenWrt / iStoreOS 软路由 iOS 侧载与开发者中枢：支持无线本地签发（含 1–2 GB 大体积 IPA 与免费账号大内存权限）、无人值守自动续签、旧描述文件安全清理与回滚，以及面向 iOS 17–27（含 TXM）的远程无线 JIT 激活。
+
+## 核心设计目标
+
+- **极致轻量单二进制**：编译为 `x86_64-unknown-linux-musl` 静态可执行文件，无 glibc `.so` 包装、无 `mdns-sd` 内存泄漏、常驻低内存。
+- **零侵入本地运行**：复用局域网与 WireGuard 隧道直连 iOS Remote Pairing（RSD），无需在 iOS 设备上长期开启回环 VPN 或额外安装调试 App 占槽位。
+- **全链路大 IPA 签发**：流式二进制分片上传、NVMe 分阶段解压校验、无进展心跳超时与 `INCREASED_MEMORY_LIMIT` 自动启用。
+- **原生远程 TXM JIT**：基于 `idevice` 实现 iOS 26.4+ / 27 Cryptex DDI 按需挂载与纯 Rust `brk #0xf00d` 断点握手，握手完成即 `detach`。
+
+## 演进路线
+
+- **阶段 0**：独立建仓、合并实机修复（App ID 缺失自动重注册 / 证书按公钥指纹匹配）、彻底移除 `mdns-sd` 与 `--altserver`。
+- **阶段 1**：将调度、设备发现、Web UI 与本地 ADI 代理收编为单一静态 musl 二进制 + 极简 LuCI 壳。
+- **阶段 2**：打通 `uhttpd` 同源流式上传、1–2 GB 大 IPA 全链路与 `INCREASED_MEMORY_LIMIT` 自动开启。
+- **阶段 3**：集成 Cryptex / Personalized DDI 挂载与纯 Rust TXM `brk #0xf00d` 远程 JIT 引擎。
+
+## 合规与发行边界
+
+- 本仓库源码采用 **MIT** 许可证公开发布。
+- 任何涉及第三方专有组件或独立虚拟机运行时（例如用户自行在本机部署的本地 ADI 运行时镜像）均**不包含**在本仓库或公开发行包中，仅保留接口与文档说明。
+
+## 致谢（Acknowledgements）
+
+- 早期核心架构与续签思路参考了 [BartolomeoRusso9/AltKeeper](https://github.com/BartolomeoRusso9/AltKeeper)（MIT）。
+- iOS 侧载与签名流程基于 [nab138/isideload](https://github.com/nab138/isideload)（MIT）与 [isideload-apple-codesign](https://crates.io/crates/isideload-apple-codesign)（MPL-2.0）。
+- iOS 无线配对、RSD 隧道、AFC、Misagent、DVT、Cryptex DDI 与 DebugProxy 通信基于 [jkcoxson/idevice](https://github.com/jkcoxson/idevice)（MIT）。
+- iOS 26 / 27 TXM `brk #0xf00d` 通用断点握手协议参考社区公开规范（含 StikJIT / Kernarium 公开接口文档）；本仓库独立实现，未复用任何 AGPL 代码。
+
+完整第三方许可证声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。

@@ -1,0 +1,45 @@
+# Build & packaging outputs
+/target/
+*.ipk
+*.zip
+*.tar.gz
+*.deb
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+
+# Local runtime state & private credentials (NEVER commit!)
+*.plist
+*.mobileprovision
+*.pem
+*.key
+*.p12
+*.cer
+*.qcow2
+*.dmg
+*.img
+account.json
+credentials.json
+developer-session.json
+identity.json
+anisette_state
+pin.txt
+*.private.log
+/state/
+/profili-salvati/
+/profile-backups/
+/data/
+/akadi-vm/
+/dist/
+.env
+.env.*
+
+# Editor & OS junk
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc
+.vscode/
+.idea/

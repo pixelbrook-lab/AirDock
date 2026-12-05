@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AltKeeper</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --text: #1b1f24; --muted: #5b6673; --line: #dfe3e8;
+    --accent: #0a6cff; --accent-text: #ffffff;
+    --ok: #12805c; --ok-bg: #e2f5ec; --soon: #9a6700; --soon-bg: #fff3d1;
+    --urgent: #b42318; --urgent-bg: #fde7e4; --track: #e6e9ee;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101418; --card: #191f26; --text: #e8ecf1; --muted: #9aa6b3; --line: #2b3440;
+      --accent: #4c9aff; --accent-text: #0b1220;
+      --ok: #4cc79b; --ok-bg: #12352a; --soon: #f0b429; --soon-bg: #3a2e0f;
+      --urgent: #ff8a7a; --urgent-bg: #3d1a17; --track: #26303b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 640px; margin: 0 auto; padding: 16px 16px 40px; }
+  h1 { font-size: 1.4rem; margin: 8px 0 2px; }
+  .sub { color: var(--muted); margin: 0 0 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 16px; margin: 0 0 14px;
+  }
+  .card h2 { font-size: 1.05rem; margin: 0 0 10px; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .grow { flex: 1 1 auto; }
+  .pill {
+    display: inline-block; padding: 3px 11px; border-radius: 999px; font-weight: 600;
+    font-size: .9rem; background: var(--track); color: var(--muted);
+  }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .pill.bad { background: var(--urgent-bg); color: var(--urgent); }
+  .muted { color: var(--muted); font-size: .92rem; }
+  .banner {
+    border-radius: 10px; padding: 10px 12px; margin: 10px 0 0; background: var(--soon-bg);
+    color: var(--soon); font-size: .95rem;
+  }
+  .banner.bad { background: var(--urgent-bg); color: var(--urgent); }
+  .banner.good { background: var(--ok-bg); color: var(--ok); }
+  ul.plain { list-style: none; margin: 0; padding: 0; }
+  ul.plain li { padding: 10px 0; border-top: 1px solid var(--line); }
+  ul.plain li:first-child { border-top: 0; padding-top: 0; }
+  .app-name { font-weight: 600; word-break: break-all; }
+  .bar { height: 8px; border-radius: 6px; background: var(--track); overflow: hidden; margin-top: 6px; }
+  .bar > span { display: block; height: 100%; border-radius: 6px; background: var(--ok); }
+  li.soon .bar > span { background: var(--soon); }
+  li.urgent .bar > span { background: var(--urgent); }
+  li.soon .when { color: var(--soon); } li.urgent .when { color: var(--urgent); }
+  button {
+    font: inherit; font-weight: 600; border-radius: 10px; padding: 10px 14px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--card); color: var(--text);
+  }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  label { display: block; font-weight: 600; margin: 10px 0 4px; }
+  label.check { font-weight: 400; display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
+  input[type=text], input[type=password], input[type=email], input[type=tel] {
+    width: 100%; font: inherit; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+  }
+  input.code { font-size: 1.4rem; letter-spacing: .3em; text-align: center; max-width: 12ch; }
+  pre.log {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto;
+    max-height: 240px; overflow-y: auto; margin: 10px 0 0; white-space: pre-wrap; word-break: break-word;
+  }
+  .hist .ico { width: 1.4em; display: inline-block; }
+  [hidden] { display: none !important; }
+  footer { color: var(--muted); font-size: .85rem; text-align: center; margin-top: 20px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AltKeeper</h1>
+  <p class="sub">Keeps your iPhone apps alive by renewing their profiles.</p>
+
+  <div class="banner bad" id="no-pairing" hidden>
+    iPhone pairing is missing (<code>rp-pairing.plist</code>). Set it up once with a USB cable:
+    follow the guide in the README.
+  </div>
+
+  <section class="card" aria-live="polite">
+    <h2>iPhone</h2>
+    <div class="row">
+      <span class="pill" id="phone-pill">Checking…</span>
+      <span class="muted grow" id="phone-addr"></span>
+      <button id="btn-check" type="button">Check again</button>
+    </div>
+    <div class="banner bad" id="phone-error" hidden></div>
+  </section>
+
+  <section class="card">
+    <h2>Your apps</h2>
+    <p class="muted" id="apps-empty" hidden></p>
+    <ul class="plain" id="apps"></ul>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" id="btn-due" type="button">Renew expiring apps</button>
+      <button id="btn-all" type="button">Renew all now</button>
+    </div>
+    <p class="muted" id="renew-hint" style="margin:8px 0 0"></p>
+    <div id="job" hidden>
+      <div class="banner" id="job-status"></div>
+      <pre class="log" id="job-log"></pre>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Apple ID</h2>
+    <div id="account-info" hidden>
+      <div class="row">
+        <span class="grow"><strong id="acc-id"></strong><br><span class="muted" id="acc-pw"></span></span>
+        <button id="btn-change" type="button">Change account</button>
+      </div>
+    </div>
+    <form id="login-form" autocomplete="off" hidden>
+      <label for="apple-id">Apple ID (email)</label>
+      <input id="apple-id" type="email" autocomplete="username" inputmode="email" autocapitalize="off" spellcheck="false">
+      <label for="apple-pw">Password</label>
+      <input id="apple-pw" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false">
+      <label class="check"><input type="checkbox" id="show-pw"> Show password</label>
+      <label class="check"><input type="checkbox" id="save-pw" checked>
+        <span>Save the password on this server for automatic renewals<br>
+        <span class="muted">It is stored as plain text in a private server file.</span></span></label>
+      <button class="primary" id="btn-login" type="submit">Sign in</button>
+      <p class="muted">Try only once at a time: repeated failures may cause Apple to block sign-ins temporarily.</p>
+    </form>
+    <form id="code-form" autocomplete="off" hidden>
+      <div class="banner good">Apple sent a 6-digit code to your devices.</div>
+      <div class="banner bad" id="code-error" hidden></div>
+      <label for="code">Code</label>
+      <input id="code" class="code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code">
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="btn-code" type="submit">Submit code</button>
+        <button id="btn-resend" type="button">Resend code</button>
+      </div>
+    </form>
+    <div class="banner" id="login-msg" hidden></div>
+  </section>
+
+  <section class="card hist">
+    <h2>Recent renewals</h2>
+    <p class="muted" id="hist-empty">Nothing yet. Automatic renewal runs every evening when configured on the server.</p>
+    <ul class="plain" id="hist"></ul>
+  </section>
+
+  <footer>For use on your home network only.</footer>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let state = null, showForm = false, timer = null, sending = false;
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "altkeeper" },
+    body: JSON.stringify(body),
+  };
+  const r = await fetch(path, opt);
+  let j = {};
+  try { j = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error(j.error || ("Error " + r.status));
+  return j;
+}
+
+function days(n) {
+  if (n < 0) return "expired " + (-n) + (n === -1 ? " day ago" : " days ago");
+  if (n === 0) return "expires today";
+  return "expires in " + n + (n === 1 ? " day" : " days");
+}
+
+function li(cls, ...kids) {
+  const e = document.createElement("li");
+  if (cls) e.className = cls;
+  kids.forEach((k) => e.append(k));
+  return e;
+}
+function span(text, cls) {
+  const e = document.createElement("span");
+  if (cls) e.className = cls;
+  e.textContent = text;
+  return e;
+}
+function div(cls, ...kids) {
+  const e = document.createElement("div");
+  if (cls) e.className = cls;
+  kids.forEach((k) => e.append(k));
+  return e;
+}
+
+function show(id, on) { $(id).hidden = !on; }
+function banner(id, text, cls) {
+  const e = $(id);
+  e.className = "banner" + (cls ? " " + cls : "");
+  e.textContent = text || "";
+  e.hidden = !text;
+}
+
+function render(s) {
+  state = s;
+  show("no-pairing", !s.pairing);
+
+  // iPhone
+  const pill = $("phone-pill"), p = s.phone;
+  if (p.checking) { pill.textContent = "Checking…"; pill.className = "pill"; }
+  else if (p.reachable === true) { pill.textContent = "iPhone reachable"; pill.className = "pill ok"; }
+  else if (p.reachable === false) { pill.textContent = "iPhone unreachable"; pill.className = "pill bad"; }
+  else { pill.textContent = "Not checked yet"; pill.className = "pill"; }
+  $("phone-addr").textContent = p.reachable && p.address ? p.address : "";
+  const err = p.reachable === false ? p.error : "";
+  banner("phone-error", err, "bad");
+  $("phone-error").title = p.detail || "";
+
+  // App
+  const ul = $("apps");
+  ul.replaceChildren();
+  s.apps.forEach((a) => {
+    const pct = Math.max(4, Math.min(100, Math.round((Math.max(a.days, 0) / 7) * 100)));
+    const bar = div("bar", span(""));
+    bar.firstChild.style.width = pct + "%";
+    ul.append(li(a.level,
+      div("app-name", document.createTextNode(a.label)),
+      div("muted", span(days(a.days), "when"), document.createTextNode(" · " + a.expires.slice(0, 10))),
+      bar));
+  });
+  const empty = $("apps-empty");
+  if (!s.account.present) { empty.textContent = "Sign in with your Apple ID to see your apps."; empty.hidden = false; }
+  else if (p.reachable === false) { empty.textContent = "Apps cannot be read while the iPhone is unreachable."; empty.hidden = false; }
+  else if (!s.apps.length && p.reachable === true) { empty.textContent = "No apps found for this Apple ID."; empty.hidden = false; }
+  else { empty.hidden = true; }
+
+  // Renewal buttons
+  const canRenew = s.account.present && s.account.password_saved && s.account.team && !s.busy;
+  $("btn-due").disabled = !canRenew;
+  $("btn-all").disabled = !canRenew;
+  $("btn-check").disabled = s.busy;
+  $("renew-hint").textContent = !s.account.present ? "Sign in with your Apple ID first."
+    : !s.account.password_saved ? "The password must be saved to renew: sign in again and leave the checkbox selected."
+    : s.busy ? "Working…" : "";
+
+  // Lavoro in corso o appena finito
+  const job = s.job;
+  show("job", !!job.kind);
+  if (job.kind) {
+    const st = $("job-status");
+    if (job.running) { st.className = "banner"; st.textContent = "Renewal in progress. Keep this page open until it finishes…"; }
+    else if (job.ok) { st.className = "banner good"; st.textContent = "Done."; }
+    else { st.className = "banner bad"; st.textContent = "It did not complete successfully. Check the last line."; }
+    const log = $("job-log");
+    const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+    log.textContent = job.lines.join("\n");
+    if (atEnd) log.scrollTop = log.scrollHeight;
+  }
+
+  // Apple ID
+  const phase = s.login.phase;
+  const working = phase === "working", needs = phase === "needs_code";
+  show("account-info", s.account.present && !showForm && !working && !needs);
+  if (s.account.present) {
+    $("acc-id").textContent = s.account.apple_id || "";
+    $("acc-pw").textContent = s.account.password_saved ? "Password saved for automatic renewals" : "Password not saved";
+  }
+  show("login-form", (!s.account.present || showForm || working || phase === "failed") && !needs);
+  $("btn-login").disabled = working || sending || (s.busy && !working);
+  $("btn-login").textContent = working ? "Signing in…" : "Sign in";
+  show("code-form", needs);
+  banner("code-error", needs ? s.login.code_error : "", "bad");
+  banner("login-msg", phase === "done" || phase === "failed" ? s.login.message : "",
+         phase === "done" ? "good" : "bad");
+  if (phase === "done" && showForm) showForm = false;
+
+  // Storico
+  const hist = $("hist");
+  hist.replaceChildren();
+  s.history.forEach((h) => {
+    hist.append(li("", div("", span(h.ok ? "✓" : "✗", "ico"), document.createTextNode(h.summary)),
+      div("muted", document.createTextNode(h.when))));
+  });
+  $("hist-empty").hidden = s.history.length > 0;
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  let fast = false;
+  try {
+    render(await api("/api/state"));
+    fast = state.busy || state.phone.checking || state.login.phase === "working" ||
+           state.login.phase === "needs_code" || state.job.running;
+  } catch (e) {
+    banner("phone-error", "Cannot reach the server: " + e.message, "bad");
+  }
+  timer = setTimeout(refresh, fast ? 1500 : 15000);
+}
+
+async function act(fn, errId) {
+  try { await fn(); } catch (e) { banner(errId || "phone-error", e.message, "bad"); }
+  refresh();
+}
+
+$("btn-check").onclick = () => act(() => api("/api/check", {}));
+$("btn-due").onclick = () => act(() => api("/api/renew", { mode: "due" }));
+$("btn-all").onclick = () => {
+  if (confirm("Renew all apps now? This takes about a minute and usually does not need to be done often.")) {
+    act(() => api("/api/renew", { mode: "now" }));
+  }
+};
+$("btn-change").onclick = () => { showForm = true; if (state) render(state); $("apple-id").focus(); };
+$("show-pw").onchange = (e) => { $("apple-pw").type = e.target.checked ? "text" : "password"; };
+
+$("login-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  sending = true; $("btn-login").disabled = true;
+  try {
+    await api("/api/login", {
+      apple_id: $("apple-id").value, password: $("apple-pw").value,
+      save_password: $("save-pw").checked,
+    });
+    $("apple-pw").value = "";
+  } catch (e) { banner("login-msg", e.message, "bad"); }
+  sending = false;
+  refresh();
+};
+
+$("code-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  try { await api("/api/login/code", { code: $("code").value }); $("code").value = ""; }
+  catch (e) { banner("code-error", e.message, "bad"); }
+  refresh();
+};
+$("btn-resend").onclick = () => act(() => api("/api/login/resend", {}), "code-error");
+
+refresh();
+</script>
+</body>
+</html>

@@ -1,0 +1,38 @@
+name: Build AirDock (x86_64-unknown-linux-musl)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    container:
+      image: rust:alpine
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install musl static build dependencies
+        run: |
+          apk add --no-cache musl-dev gcc make perl xz-dev xz-static
+      - name: Run unit tests
+        env:
+          LIBLZMA_STATIC: "1"
+        run: cargo test --locked --target x86_64-unknown-linux-musl
+      - name: Build static musl release binary
+        env:
+          LIBLZMA_STATIC: "1"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release --locked --target x86_64-unknown-linux-musl
+          ls -lh target/x86_64-unknown-linux-musl/release/airdock
+          file target/x86_64-unknown-linux-musl/release/airdock || true
+      - uses: actions/upload-artifact@v4
+        with:
+          name: airdock-linux-x86_64-musl
+          path: target/x86_64-unknown-linux-musl/release/airdock
+          retention-days: 7
