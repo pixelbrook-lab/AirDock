@@ -2,4 +2,20 @@
 [ -n "$IPKG_INSTROOT" ] && exit 0
 /etc/init.d/airdock stop >/dev/null 2>&1 || true
 /etc/init.d/airdock disable >/dev/null 2>&1 || true
+if [ -f /etc/config/uhttpd ]; then
+    existing="$(uci -q get uhttpd.main.proxy_prefix || true)"
+    changed=0
+    for item in $existing; do
+        case "$item" in
+            /airdock-stream=*)
+                uci -q del_list "uhttpd.main.proxy_prefix=$item"
+                changed=1
+                ;;
+        esac
+    done
+    if [ "$changed" = 1 ]; then
+        uci -q commit uhttpd
+        /etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+    fi
+fi
 exit 0

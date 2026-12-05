@@ -109,6 +109,10 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
 
     let stream_router = Router::new()
         .route("/api/ipa/jobs/{id}/chunks", put(handle_stream_chunk))
+        .route(
+            "/airdock-stream/api/ipa/jobs/{id}/chunks",
+            put(handle_stream_chunk),
+        )
         .layer(DefaultBodyLimit::max(32 * 1024 * 1024));
 
     let app = Router::new()
@@ -163,23 +167,33 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
         .map_err(|e| format!("server error: {e}"))
 }
 
-async fn auth_guard(State(st): State<Arc<DaemonState>>, req: Request, next: Next) -> Response {
-    let is_stream_chunk =
-        req.method() == Method::PUT && req.uri().path().starts_with("/api/ipa/jobs/");
+fn extract_stream_chunk_job_id(path: &str) -> Option<&str> {
+    let rest = path
+        .strip_prefix("/api/ipa/jobs/")
+        .or_else(|| path.strip_prefix("/airdock-stream/api/ipa/jobs/"))?;
+    let id = rest.strip_suffix("/chunks")?;
+    if !id.is_empty() && !id.contains('/') {
+        Some(id)
+    } else {
+        None
+    }
+}
 
-    if is_stream_chunk {
+async fn auth_guard(State(st): State<Arc<DaemonState>>, req: Request, next: Next) -> Response {
+    let stream_job_id = if req.method() == Method::PUT {
+        extract_stream_chunk_job_id(req.uri().path()).map(str::to_string)
+    } else {
+        None
+    };
+
+    if let Some(job_id) = stream_job_id {
         // 二进制流式分片走绑定单次 Job 的一次性 Upload Ticket，无需暴露 Basic 密码至反代流
-        let path = req.uri().path();
-        let job_id = path
-            .strip_prefix("/api/ipa/jobs/")
-            .and_then(|rest| rest.strip_suffix("/chunks"))
-            .unwrap_or("");
         let ticket = req
             .headers()
             .get("x-upload-ticket")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        if !st.queue.verify_upload_ticket(ticket, job_id) {
+        if !st.queue.verify_upload_ticket(ticket, &job_id) {
             return (
                 StatusCode::UNAUTHORIZED,
                 Json(json!({"error": "上传凭据无效或已过期"})),
@@ -372,6 +386,7 @@ async fn handle_state(State(st): State<Arc<DaemonState>>) -> Json<Value> {
         "network": network,
         "capabilities": {
             "stream_upload": true,
+            "increased_memory_limit": true,
             "local_adi": st.adi.is_some(),
             "single_binary": true,
         },
@@ -645,4 +660,24 @@ fn basic_password_ok(headers: &HeaderMap, pin: &str) -> bool {
         diff |= (a ^ b) as usize;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_stream_chunk_job_id;
+
+    #[test]
+    fn stream_chunk_job_id_accepts_direct_and_uhttpd_prefix() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            extract_stream_chunk_job_id(&format!("/api/ipa/jobs/{id}/chunks")),
+            Some(id)
+        );
+        assert_eq!(
+            extract_stream_chunk_job_id(&format!("/airdock-stream/api/ipa/jobs/{id}/chunks")),
+            Some(id)
+        );
+        assert_eq!(extract_stream_chunk_job_id("/api/ipa/jobs/a/b/chunks"), None);
+        assert_eq!(extract_stream_chunk_job_id("/api/manager/chunk"), None);
+    }
 }

@@ -13,6 +13,8 @@ pub struct PhoneProfile {
     pub bundle_id: Option<String>,
     pub expires: Option<plist::Date>,
     pub created: Option<plist::Date>,
+    /// 描述文件是否已授权 `com.apple.developer.kernel.increased-memory-limit`（大内存权限）。
+    pub increased_memory_limit: bool,
 }
 
 /// Extensions share their containing application's bundle identifier prefix.
@@ -77,12 +79,15 @@ pub fn parse(raw: &[u8]) -> Option<PhoneProfile> {
         .and_then(|a| a.first())
         .and_then(|v| v.as_string())
         .map(str::to_string);
-    let app_identifier = d
-        .get("Entitlements")
-        .and_then(|v| v.as_dictionary())
+    let entitlements = d.get("Entitlements").and_then(|v| v.as_dictionary());
+    let app_identifier = entitlements
         .and_then(|e| e.get("application-identifier"))
         .and_then(|v| v.as_string())
         .map(str::to_string);
+    let increased_memory_limit = entitlements
+        .and_then(|e| e.get("com.apple.developer.kernel.increased-memory-limit"))
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false);
     let bundle_id = match (&team_id, &app_identifier) {
         (Some(t), Some(a)) => a.strip_prefix(&format!("{t}.")).map(str::to_string),
         _ => None,
@@ -95,6 +100,7 @@ pub fn parse(raw: &[u8]) -> Option<PhoneProfile> {
         bundle_id,
         expires: d.get("ExpirationDate").and_then(|v| v.as_date()),
         created: d.get("CreationDate").and_then(|v| v.as_date()),
+        increased_memory_limit,
     })
 }
 
@@ -113,6 +119,7 @@ mod tests {
             expires: Some(plist::Date::from(
                 SystemTime::now() + Duration::from_secs(days * 86_400),
             )),
+            increased_memory_limit: false,
         }
     }
 
@@ -160,5 +167,22 @@ mod tests {
         assert!(belongs_to_installed_app("app.reader.TEAM.share",&installed));
         assert!(!belongs_to_installed_app("app.reader.TEAMother",&installed));
         assert!(!belongs_to_installed_app("app.reader.TEAM.share",&std::collections::HashSet::new()));
+    }
+
+    #[test]
+    fn parse_detects_increased_memory_limit_entitlement() {
+        let raw = br#"CMS-PREFIX<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>UUID</key><string>11111111-2222-3333-4444-555555555555</string>
+  <key>Name</key><string>Andarium</string>
+  <key>TeamIdentifier</key><array><string>TEAM123</string></array>
+  <key>Entitlements</key><dict>
+    <key>application-identifier</key><string>TEAM123.com.example.andarium</string>
+    <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+  </dict>
+</dict></plist>CMS-TAIL"#;
+        let parsed = parse(raw).unwrap();
+        assert_eq!(parsed.bundle_id.as_deref(), Some("com.example.andarium"));
+        assert!(parsed.increased_memory_limit);
     }
 }

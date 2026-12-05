@@ -45,9 +45,12 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 
 # vendor/isideload 基于 isideload 0.3.17 (MIT)：
 # 1) src/anisette/remote_v3/mod.rs 将客户端标识调整为 "com.apple.akd/1.0" 以规避 Apple 503；
-# 2) src/sideload/cert_identity.rs 按团队证书 Issued 状态、公钥指纹与有效期匹配，解除固定机器名依赖。
+# 2) src/sideload/cert_identity.rs 按团队证书 Issued 状态、公钥指纹与有效期匹配，解除固定机器名依赖；
+# 3) src/sideload/install.rs 将 AFC 传输读盘缓冲放大至 256 KiB 堆缓冲以加速 1–2 GB 大 IPA 安装。
+# idevice 固定到上游 jkcoxson/idevice rev 49e9584 (MIT)，内置 jktcp 0.1.8 (8192 MSS) 与 iOS 26.4+/27 cryptexd。
 [patch.crates-io]
 isideload = { path = "vendor/isideload" }
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e9584" }
 
 [profile.release]
 opt-level = "s"

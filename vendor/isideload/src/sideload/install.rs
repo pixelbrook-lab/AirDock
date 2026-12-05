@@ -175,7 +175,7 @@ fn afc_upload_dir<'a>(
 
                 use std::io::Read;
                 let mut input = std::fs::File::open(&path)?;
-                let mut buffer = [0u8; 64 * 1024];
+                let mut buffer = vec![0u8; 256 * 1024];
                 loop {
                     let count = input.read(&mut buffer)?;
                     if count == 0 { break; }

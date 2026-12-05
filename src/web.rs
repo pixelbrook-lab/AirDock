@@ -864,6 +864,7 @@ mod tests {
             expires: Some(plist::Date::from(
                 SystemTime::now() + Duration::from_secs(days * 86_400 + 3_600),
             )),
+            increased_memory_limit: false,
         }
     }
 

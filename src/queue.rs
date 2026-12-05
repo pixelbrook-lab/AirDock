@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -24,9 +25,9 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::backups::{BackupBeginToken, ProfileBackups};
-use crate::config::{atomic_write_json, atomic_write_private, disk_free_bytes, now_f64};
+use crate::config::{atomic_write_json, atomic_write_private, disk_free_bytes, now_f64, now_secs};
 use crate::phone::ConnectOptions;
-use crate::registry::{DeviceRow, pairing_files, remember_device};
+use crate::registry::{DeviceRow, remember_device};
 
 pub const MIB: u64 = 1024 * 1024;
 pub const TERMINAL_STATES: &[&str] = &["installed", "failed", "cancelled", "expired", "needs_attention"];
@@ -461,7 +462,7 @@ pub struct ManagerConfig {
 }
 
 fn default_max_ipa_mb() -> u64 {
-    512
+    2048
 }
 fn default_reserve_mb() -> u64 {
     512
@@ -485,7 +486,7 @@ fn default_device_port() -> u16 {
 impl Default for ManagerConfig {
     fn default() -> Self {
         Self {
-            max_ipa_mb: 512,
+            max_ipa_mb: 2048,
             reserve_mb: 512,
             queue_ttl_hours: 6,
             default_device_name: default_device_name(),
@@ -514,7 +515,6 @@ struct ManagerDiskState {
 
 #[derive(Debug, Clone)]
 pub struct UploadTicket {
-    pub token: String,
     pub job_id: String,
     pub expires_at: f64,
 }
@@ -767,17 +767,6 @@ impl InstallQueue {
             .config
             .device_address
             .clone()
-    }
-
-    pub fn default_udid(&self) -> Option<String> {
-        self.inner
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .device
-            .get("udid")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(String::from)
     }
 
     pub fn remember_verified_device(
@@ -1124,7 +1113,10 @@ impl InstallQueue {
             return Err(QueueError::new("发布信息不能超过 1024 字"));
         }
         if size == 0 || size > g.config.max_ipa_mb * MIB {
-            return Err(QueueError::new("IPA 超过单文件上限"));
+            return Err(QueueError::new(format!(
+                "IPA 超过单文件上限（当前 {} MB，可在安装设置中调高至 4096 MB）",
+                g.config.max_ipa_mb
+            )));
         }
         if !filename.to_ascii_lowercase().ends_with(".ipa") {
             return Err(QueueError::new("请选择 IPA 文件"));
@@ -1141,7 +1133,8 @@ impl InstallQueue {
         if active_count >= 3 {
             return Err(QueueError::new("安装队列已满，最多等待三个任务"));
         }
-        let reserve = size.saturating_mul(3).saturating_add(64 * MIB);
+        // 预留 2x 体积 + 256 MiB（解压后会立即清理当前任务的 original.ipa，且就地签名不翻倍占盘）
+        let reserve = size.saturating_mul(2).saturating_add(256 * MIB);
         if self.free_for_locked(&g, None) < reserve as i64 {
             return Err(QueueError::new(
                 "磁盘空间不足：需预留上传、解压、签名空间和系统安全余量",
@@ -1192,14 +1185,13 @@ impl InstallQueue {
             job["group_id"] = json!(ident);
         }
 
-        // 同步签发绑定单次任务的 Upload Ticket（供阶段 2 流式 PUT 直传使用）
+        // 同步签发绑定单次任务的 Upload Ticket（供同源 uhttpd -F 原生流式 PUT 直传使用）
         let ticket = uuid::Uuid::new_v4().simple().to_string();
         g.upload_tickets.insert(
             ticket.clone(),
             UploadTicket {
-                token: ticket.clone(),
                 job_id: ident.clone(),
-                expires_at: now + 3600.0,
+                expires_at: now + 7200.0,
             },
         );
         g.jobs.push(job.clone());
@@ -1207,6 +1199,7 @@ impl InstallQueue {
         Ok(json!({
             "job": job,
             "chunk_bytes": 32768,
+            "stream_chunk_bytes": 4 * MIB,
             "upload_ticket": ticket,
         }))
     }
@@ -1281,10 +1274,17 @@ impl InstallQueue {
             self.end_job_locked(&mut g, idx, "failed", "文件写入失败，临时文件已清理");
             return Err(QueueError::new("文件写入失败，临时文件已清理"));
         }
+        let now = now_f64();
         let new_received = received + raw.len() as u64;
         g.jobs[idx]["received"] = json!(new_received);
-        g.jobs[idx]["updated"] = json!(now_f64());
-        if new_received % MIB < raw.len() as u64 || new_received == size {
+        g.jobs[idx]["updated"] = json!(now);
+        // 每次成功写入分片，滚动续期该任务 Upload Ticket，避免大包慢网中途过期
+        for t in g.upload_tickets.values_mut() {
+            if t.job_id == id {
+                t.expires_at = t.expires_at.max(now + 600.0);
+            }
+        }
+        if new_received % (4 * MIB) < raw.len() as u64 || new_received == size {
             let _ = self.save_locked(&mut g);
         }
         Ok(json!({"received": new_received}))
@@ -1651,7 +1651,7 @@ impl InstallQueue {
             let st = j.get("state").and_then(Value::as_str).unwrap_or("");
             let updated = j.get("updated").and_then(Value::as_f64).unwrap_or(0.0);
             let expires = j.get("expires").and_then(Value::as_f64).unwrap_or(f64::MAX);
-            if st == "uploading" && now - updated > 120.0 {
+            if st == "uploading" && now - updated > 180.0 {
                 to_end.push((idx, "cancelled", "上传连接中断或超时，文件已清理"));
             } else if st == "waiting" && now > expires {
                 to_end.push((idx, "expired", "等待设备超时，IPA 已删除；需要安装时请重新上传"));
@@ -1720,6 +1720,8 @@ impl InstallQueue {
             let exec = entry.unix_mode().unwrap_or(0) & 0o111 != 0;
             let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(if exec { 0o755 } else { 0o600 }));
         }
+        // 解压成功后立即删除本任务目录的 original.ipa 释放 NVMe 峰值空间（多设备硬链接 sibling 不受影响）
+        let _ = fs::remove_file(&ipa);
         Ok(out.join(root_rel))
     }
 
@@ -1943,29 +1945,59 @@ impl InstallQueue {
             }
 
             let bundle_str = bundle_dir.to_string_lossy().into_owned();
-            let installed = crate::manager::install_bundle_inproc(
+            let last_progress = Arc::new(AtomicU64::new(now_secs()));
+            let last_pct = Arc::new(AtomicU64::new(u64::MAX));
+            let cur_stage = Arc::new(Mutex::new("connecting".to_string()));
+
+            let lp_cb = last_progress.clone();
+            let pct_cb = last_pct.clone();
+            let stage_cb = cur_stage.clone();
+
+            let install_fut = crate::manager::install_bundle_inproc(
                 target_addr,
                 &target_opts,
                 Some(&team_id),
                 &bundle_str,
-                |ev| {
-                    let mut g = me_for_cb.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(j) = g
-                        .jobs
-                        .iter_mut()
-                        .find(|j| j.get("id").and_then(Value::as_str) == Some(jid_for_cb.as_str()))
-                    {
-                        match ev.get("event").and_then(Value::as_str) {
-                            Some("stage") => {
-                                if let Some(st) = ev.get("stage").and_then(Value::as_str) {
-                                    let msg = match st {
-                                        "connecting" => "连接设备",
-                                        "signing" => "正在签名",
-                                        "installing" => "正在安装",
-                                        "verifying" => "核对设备上的应用版本",
-                                        _ => "",
-                                    };
-                                    if !msg.is_empty() {
+                move |ev| {
+                    lp_cb.store(now_secs(), Ordering::Relaxed);
+                    match ev.get("event").and_then(Value::as_str) {
+                        Some("progress") => {
+                            let Some(pct) = ev.get("percent").and_then(Value::as_u64) else {
+                                return;
+                            };
+                            let clamped = pct.min(100);
+                            if pct_cb.swap(clamped, Ordering::Relaxed) == clamped {
+                                return;
+                            }
+                            let mut g = me_for_cb.inner.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(j) = g
+                                .jobs
+                                .iter_mut()
+                                .find(|j| j.get("id").and_then(Value::as_str) == Some(jid_for_cb.as_str()))
+                            {
+                                j["progress"] = json!(clamped);
+                                j["updated"] = json!(now_f64());
+                            }
+                        }
+                        Some("stage") => {
+                            if let Some(st) = ev.get("stage").and_then(Value::as_str) {
+                                if let Ok(mut sg) = stage_cb.lock() {
+                                    *sg = st.to_string();
+                                }
+                                let msg = match st {
+                                    "connecting" => "连接设备",
+                                    "signing" => "正在签名",
+                                    "installing" => "正在安装",
+                                    "verifying" => "核对设备上的应用版本",
+                                    _ => "",
+                                };
+                                if !msg.is_empty() {
+                                    let mut g = me_for_cb.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                    if let Some(j) = g
+                                        .jobs
+                                        .iter_mut()
+                                        .find(|j| j.get("id").and_then(Value::as_str) == Some(jid_for_cb.as_str()))
+                                    {
                                         j["state"] = json!(st);
                                         j["message"] = json!(msg);
                                         j["updated"] = json!(now_f64());
@@ -1973,29 +2005,72 @@ impl InstallQueue {
                                     }
                                 }
                             }
-                            Some("progress") => {
-                                if let Some(pct) = ev.get("percent").and_then(Value::as_u64) {
-                                    j["progress"] = json!(pct.min(100));
+                        }
+                        Some("info") => {
+                            let detail = ev.get("detail").and_then(Value::as_str).unwrap_or("");
+                            let msg = match detail {
+                                "enabling_increased_memory_limit" => "正在启用大内存权限（INCREASED_MEMORY_LIMIT）",
+                                "increased_memory_limit_granted" => "已取得大内存权限，正在签名",
+                                _ => "",
+                            };
+                            if !msg.is_empty() {
+                                let mut g = me_for_cb.inner.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(j) = g
+                                    .jobs
+                                    .iter_mut()
+                                    .find(|j| j.get("id").and_then(Value::as_str) == Some(jid_for_cb.as_str()))
+                                {
+                                    j["message"] = json!(msg);
+                                    j["updated"] = json!(now_f64());
                                 }
                             }
-                            _ => {}
                         }
+                        _ => {}
                     }
                 },
-            )
-            .await
-            .map_err(|e| {
-                let friendly = error_message_for_code(&e)
-                    .map(String::from)
-                    .unwrap_or_else(|| {
-                        if let Some(ac) = crate::apple::failure_code(&e) {
-                            format!("Apple 签名失败，错误码 {ac}")
-                        } else {
-                            "签名或安装失败：请检查账户授权、证书额度、应用权限及设备连接".into()
-                        }
-                    });
-                QueueError::with_code(friendly, e)
-            })?;
+            );
+
+            // 无进展心跳看门狗：只要传输/签名持续推进就不设硬上限；仅在长时间无进展或用户取消时中止
+            let me_wd = self.clone();
+            let jid_wd = job_id.clone();
+            let watchdog_fut = async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if me_wd.is_cancel_requested(&jid_wd) {
+                        return Err(QueueError::with_code("任务已取消", "cancelled"));
+                    }
+                    let idle = now_secs().saturating_sub(last_progress.load(Ordering::Relaxed));
+                    let stage = cur_stage
+                        .lock()
+                        .map(|s| s.clone())
+                        .unwrap_or_else(|_| "installing".into());
+                    let limit = if stage == "connecting" { 120 } else { 300 };
+                    if idle >= limit {
+                        return Err(QueueError::with_code(
+                            "传输或设备安装长时间无进展，已安全中止；请检查设备解锁与网络连接",
+                            "device_installation_failed",
+                        ));
+                    }
+                }
+            };
+
+            let installed = tokio::select! {
+                res = install_fut => res.map_err(|e| {
+                    let friendly = error_message_for_code(&e)
+                        .map(String::from)
+                        .unwrap_or_else(|| {
+                            if let Some(ac) = crate::apple::failure_code(&e) {
+                                format!("Apple 签名失败，错误码 {ac}")
+                            } else {
+                                "签名或安装失败：请检查账户授权、证书额度、应用权限及设备连接".into()
+                            }
+                        });
+                    QueueError::with_code(friendly, e)
+                })?,
+                wd_err = watchdog_fut => {
+                    return wd_err;
+                }
+            };
 
             let actual = installed["app"].clone();
             let actual_team = installed.get("team").and_then(Value::as_str).unwrap_or("");
@@ -2249,11 +2324,6 @@ fn parse_renewal_records(path: &Path) -> Vec<Value> {
     rows
 }
 
-/// 验证给定 `pairing` 路径处于受控目录。
-pub fn validate_managed_pairing(data_dir: &Path, pairing: &str) -> bool {
-    pairing_files(data_dir).iter().any(|p| p == pairing)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2305,5 +2375,40 @@ mod tests {
     fn redact_emails_masks_addresses() {
         let s = "failed for user@example.com, code 123";
         assert_eq!(redact_emails(s), "failed for [账户], code 123");
+    }
+
+    #[test]
+    fn stream_upload_preflight_ticket_and_raw_chunks() {
+        let dir = std::env::temp_dir().join(format!("airdock-qtest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let q = InstallQueue::open(&dir, lock);
+        assert_eq!(ManagerConfig::default().max_ipa_mb, 2048);
+
+        let payload = vec![0x5Au8; (5 * MIB) as usize];
+        let pre = q
+            .preflight(&json!({
+                "filename": "Andarium-test.ipa",
+                "size": payload.len() as u64,
+                "release_info": "stage2 test"
+            }))
+            .unwrap();
+        assert_eq!(pre["stream_chunk_bytes"].as_u64(), Some(4 * MIB));
+        let job_id = pre["job"]["id"].as_str().unwrap().to_string();
+        let ticket = pre["upload_ticket"].as_str().unwrap().to_string();
+        assert!(q.verify_upload_ticket(&ticket, &job_id));
+        assert!(!q.verify_upload_ticket(&ticket, "00000000000000000000000000000000"));
+
+        let c1 = q.chunk_raw(&job_id, 0, &payload[..(4 * MIB) as usize]).unwrap();
+        assert_eq!(c1["received"].as_u64(), Some(4 * MIB));
+        let c2 = q
+            .chunk_raw(&job_id, 4 * MIB, &payload[(4 * MIB) as usize..])
+            .unwrap();
+        assert_eq!(c2["received"].as_u64(), Some(5 * MIB));
+
+        let written = fs::read(dir.join("manager/temporary").join(&job_id).join("original.ipa")).unwrap();
+        assert_eq!(written.len(), payload.len());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

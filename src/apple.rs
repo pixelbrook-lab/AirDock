@@ -491,6 +491,17 @@ pub async fn register_renewal_app_id(
         .map_err(|e| safe_apple_error(&e))
 }
 
+/// 为指定 App ID 启用 `INCREASED_MEMORY_LIMIT`（免费/付费账号均支持，用于大型模拟器或游戏 App）。
+pub async fn enable_increased_memory_limit(
+    sess: &mut DeveloperSession,
+    team: &DeveloperTeam,
+    app: &AppId,
+) -> Result<(), String> {
+    sess.add_increased_memory_limit(team, app)
+        .await
+        .map_err(|e| safe_apple_error(&e))
+}
+
 pub async fn download_profile(
     sess: &mut DeveloperSession,
     team: &DeveloperTeam,

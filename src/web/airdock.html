@@ -554,7 +554,9 @@ function drawRecords(m){
  for(const r of [...filtered.filter(x=>x.active),...visible]){ 
   const item=document.createElement('li');const line=document.createElement('div');line.className='record-line';
   if(!r.active){const check=document.createElement('input');check.type='checkbox';check.checked=selectedRecords.has(r.id);check.setAttribute('aria-label','选择 '+r.title);check.onchange=()=>check.checked?selectedRecords.add(r.id):selectedRecords.delete(r.id);line.append(check);}
-  const body=document.createElement('div');body.className='record-body';const title=document.createElement('strong');title.textContent=(r.kind==='install'?'安装 · ':'续签 · ')+r.title+(r.kind==='install'?' · '+installStates[r.state]:'');body.append(title);
+  const body=document.createElement('div');body.className='record-body';const title=document.createElement('strong');
+  const pctSuffix=(r.kind==='install'&&r.job&&r.job.state==='installing'&&r.job.progress!=null)?` ${r.job.progress}%`:(r.kind==='install'&&r.job&&r.job.state==='uploading'&&r.job.size>0)?` ${Math.min(100,Math.round((r.job.received||0)/r.job.size*100))}%`:'';
+  title.textContent=(r.kind==='install'?'安装 · ':'续签 · ')+r.title+(r.kind==='install'?' · '+installStates[r.state]+pctSuffix:'');body.append(title);
   const note=document.createElement('p');note.className='muted';note.textContent=r.message;body.append(note);
   if(r.active&&r.kind==='install'){const cancel=document.createElement('button');cancel.textContent='取消任务';cancel.onclick=async()=>{await api('/api/manager/cancel',{id:r.job.id});await refresh();};body.append(cancel);}
   else if(r.state==='failed'){const detail=document.createElement('details');const summary=document.createElement('summary');summary.textContent='查看详情';detail.append(summary);const info=document.createElement('p');info.className='muted';const j=r.job;info.textContent=j?[j.metadata?.bundle_id,j.metadata?.version,j.metadata?.build,new Date(j.created*1000).toLocaleString(),j.sha256?'SHA-256 '+j.sha256:'',j.release_info||''].filter(Boolean).join(' · '):(r.when||stamp(r.time)).replace('interfaccia web','网页操作');detail.append(info);if(r.diagnostic||j?.error_code){const log=document.createElement('pre');log.className='log';log.textContent=r.diagnostic||('阶段：'+(j.failure_stage||'未知')+'\n错误码：'+j.error_code);detail.append(log);}body.append(detail);}
@@ -660,30 +662,73 @@ function renderManager(m) {
     return item;
   }));
 }
+let uploadAbort = null;
 async function uploadIPA(file){
   if(!file || uploadId)return;
   uploadCancelled=false;$('ipa-file').disabled=true;
   try{
     const device_ids=[...$('install-targets').querySelectorAll('input:checked')].map(x=>x.value);
     if(!device_ids.length)throw new Error('请先选择安装目标设备');
-    const p=await api('/api/manager/preflight',{filename:file.name,size:file.size,release_info:$('release-info').value,device_ids});uploadId=p.automation.job.id;
+    const p=await api('/api/manager/preflight',{filename:file.name,size:file.size,release_info:$('release-info').value,device_ids});
+    const auto=p.automation||{};
+    uploadId=auto.job.id;
     $('upload-cancel').hidden=false;
-    for(let offset=0;offset<file.size;offset+=p.automation.chunk_bytes){
+    const isProxy=!!location.pathname.match(/^(.*\/(?:airdock|altkeeper)\/proxy)(?:\/|$)/);
+    const streamBase=isProxy?'/airdock-stream':'';
+    const ticket=auto.upload_ticket||'';
+    const streamChunk=auto.stream_chunk_bytes||(4*1024*1024);
+    const legacyChunk=auto.chunk_bytes||32768;
+    const totalMB=(file.size/1048576).toFixed(1);
+    const started=performance.now();
+    const updateProgress=(sent,mode)=>{
+      const pct=Math.min(100,Math.round(sent/file.size*100));
+      const elapsed=Math.max(0.1,(performance.now()-started)/1000);
+      const speed=((sent/1048576)/elapsed).toFixed(1);
+      $('upload-feedback').textContent=`上传 ${pct}%（${(sent/1048576).toFixed(1)} / ${totalMB} MB · ${speed} MB/s${mode?' · '+mode:''}）`;
+    };
+    let useStream=!!ticket;
+    let offset=0;
+    while(offset<file.size){
       if(uploadCancelled)throw new Error('上传已取消');
-      const bytes=new Uint8Array(await file.slice(offset,offset+p.automation.chunk_bytes).arrayBuffer());
-      let raw='';for(const b of bytes)raw+=String.fromCharCode(b);
-      await api('/api/manager/chunk',{id:uploadId,offset,data:btoa(raw)});
-      $('upload-feedback').textContent=`上传 ${Math.min(100,Math.round((offset+bytes.length)/file.size*100))}%`;
+      if(useStream){
+        const end=Math.min(file.size,offset+streamChunk);
+        const blob=file.slice(offset,end);
+        uploadAbort=new AbortController();
+        const r=await fetch(`${streamBase}/api/ipa/jobs/${uploadId}/chunks?offset=${offset}`,{
+          method:'PUT',
+          headers:{'Content-Type':'application/octet-stream','X-Upload-Ticket':ticket},
+          body:blob,
+          signal:uploadAbort.signal,
+        });
+        uploadAbort=null;
+        if(offset===0 && (r.status===404||r.status===405||r.status===502||r.status===503)){
+          useStream=false;
+          continue;
+        }
+        let j={};try{j=await r.json();}catch(_){}
+        if(!r.ok)throw new Error(j.error||('流式上传失败 '+r.status));
+        offset=end;
+        updateProgress(offset,'流式直传');
+      }else{
+        const end=Math.min(file.size,offset+legacyChunk);
+        const bytes=new Uint8Array(await file.slice(offset,end).arrayBuffer());
+        let raw='';for(const b of bytes)raw+=String.fromCharCode(b);
+        await api('/api/manager/chunk',{id:uploadId,offset,data:btoa(raw)});
+        offset=end;
+        updateProgress(offset,'兼容分片');
+      }
     }
     if(uploadCancelled)throw new Error('上传已取消');
-    await api('/api/manager/finish',{id:uploadId});$('upload-feedback').textContent='已提交安装队列，设备已连接后执行。';
+    $('upload-feedback').textContent='上传完成，正在校验 IPA 完整性…';
+    await api('/api/manager/finish',{id:uploadId});
+    $('upload-feedback').textContent='已提交安装队列，设备已连接后执行。';
   }catch(e){
-    $('upload-feedback').textContent=e.message;
+    $('upload-feedback').textContent=(e&&e.name==='AbortError')?'上传已取消':e.message;
     if(uploadId){try{await api('/api/manager/cancel',{id:uploadId});}catch(_) {}}
-  }finally{uploadId=null;$('upload-cancel').hidden=true;$('ipa-file').disabled=false;$('ipa-file').value='';await refresh();}
+  }finally{uploadAbort=null;uploadId=null;$('upload-cancel').hidden=true;$('ipa-file').disabled=false;$('ipa-file').value='';await refresh();}
 }
 $('ipa-file').onchange=e=>uploadIPA(e.target.files[0]);
-$('upload-cancel').onclick=()=>{uploadCancelled=true;$('upload-feedback').textContent='正在取消并清理上传';};
+$('upload-cancel').onclick=()=>{uploadCancelled=true;if(uploadAbort){try{uploadAbort.abort();}catch(_){}}$('upload-feedback').textContent='正在取消并清理上传';};
 const drop=$('ipa-drop');drop.ondragover=e=>{e.preventDefault();drop.style.borderColor='var(--accent)';};drop.ondragleave=()=>drop.style.borderColor='var(--line)';drop.ondrop=e=>{e.preventDefault();drop.style.borderColor='var(--line)';uploadIPA(e.dataTransfer.files[0]);};
 for(const id of ['device-name','ipa-limit','queue-ttl'])$(id).oninput=()=>$(id).dataset.dirty='1';
 $('manager-settings').onsubmit=async e=>{e.preventDefault();try{const device_names=Object.fromEntries([...$('device-aliases').querySelectorAll('input')].map(x=>[x.dataset.deviceId,x.value]));await api('/api/manager/settings',{device_names,max_ipa_mb:Number($('ipa-limit').value),queue_ttl_hours:Number($('queue-ttl').value)});for(const input of $('device-aliases').querySelectorAll('input'))delete input.dataset.dirty;for(const id of ['ipa-limit','queue-ttl'])delete $(id).dataset.dirty;await refresh();}catch(err){$('upload-feedback').textContent=err.message;}};

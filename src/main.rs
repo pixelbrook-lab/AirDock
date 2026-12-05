@@ -212,7 +212,7 @@ pub async fn cmd_renew_with(
 
     // Si decide cosa rinnovare prima di parlare con Apple: se niente è in scadenza non si
     // accede affatto (meno login, meno rischio che Apple limiti le richieste).
-    let mut due: Vec<(&str, i64)> = Vec::new();
+    let mut due: Vec<(&str, i64, bool)> = Vec::new();
     for p in latest {
         let Some(bundle) = p.bundle_id.as_deref() else {
             say(&format!("   {}: bundle ID cannot be read, skipping", p.name));
@@ -223,7 +223,7 @@ pub async fn cmd_renew_with(
             say(&format!("   {bundle}: expires in {days} days, no renewal needed"));
             continue;
         }
-        due.push((bundle, days));
+        due.push((bundle, days, p.increased_memory_limit));
     }
     if due.is_empty() {
         say("Nothing to renew: skipping Apple sign-in.");
@@ -241,7 +241,7 @@ pub async fn cmd_renew_with(
     let mut done = 0;
     let expected_renewals=due.len();
     let mut replacements=Vec::new();
-    for (bundle, days) in due {
+    for (bundle, days, wants_high_mem) in due {
         if dry_run {
             if !ids.iter().any(|a| a.identifier == bundle) {
                 say(&format!("   {bundle}: App ID missing on Apple, WOULD REGISTER (dry run)"));
@@ -250,6 +250,7 @@ pub async fn cmd_renew_with(
             say(&format!("   {bundle}: expires in {days} days, WOULD RENEW (dry run)"));
             continue;
         }
+        let mut re_registered = false;
         let app = match ids.iter().find(|a| a.identifier == bundle) {
             Some(app) => app.clone(),
             None => {
@@ -258,13 +259,27 @@ pub async fn cmd_renew_with(
                 if app.identifier != bundle {
                     return Err("renewal_app_id_mismatch".into());
                 }
+                re_registered = true;
                 app
             }
         };
+        if wants_high_mem && re_registered {
+            say(&format!("   {bundle}: restoring INCREASED_MEMORY_LIMIT capability..."));
+            if let Err(e) = apple::enable_increased_memory_limit(&mut sess, &team, &app).await {
+                say(&format!("      warning: failed to restore INCREASED_MEMORY_LIMIT: {e}"));
+            }
+        }
         say(&format!("   {bundle}: expires in {days} days, downloading a new profile..."));
-        let new = apple::download_profile(&mut sess, &team, &app).await?;
+        let mut new = apple::download_profile(&mut sess, &team, &app).await?;
+        let mut bytes: Vec<u8> = new.encoded_profile.into();
+        if wants_high_mem && !re_registered && profile::parse(&bytes).is_some_and(|p| !p.increased_memory_limit) {
+            say(&format!("   {bundle}: enabling INCREASED_MEMORY_LIMIT on App ID and redownloading profile..."));
+            if apple::enable_increased_memory_limit(&mut sess, &team, &app).await.is_ok() {
+                new = apple::download_profile(&mut sess, &team, &app).await?;
+                bytes = new.encoded_profile.into();
+            }
+        }
         say(&format!("      nuovo profilo valido fino al {}", new.date_expire.to_xml_format()));
-        let bytes: Vec<u8> = new.encoded_profile.into();
         say("      reconnecting to the phone for installation...");
         let mut link = open_phone_with(Some(found_addr), opts, &mut *say).await?;
         link.misagent.install(bytes.clone()).await.map_err(dbg)?;

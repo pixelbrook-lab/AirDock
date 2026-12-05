@@ -152,6 +152,195 @@ pub async fn verify(addr: Option<SocketAddr>, id: String) -> Result<(), String> 
     event(json!({"event": "verification", "app": app}));
     Ok(())
 }
+const INCREASED_MEMORY_ENTITLEMENT: &str = "com.apple.developer.kernel.increased-memory-limit";
+
+fn plist_has_increased_memory(val: &plist::Value) -> bool {
+    val.as_dictionary()
+        .and_then(|d| d.get(INCREASED_MEMORY_ENTITLEMENT))
+        .and_then(|v| v.as_boolean())
+        .unwrap_or(false)
+}
+
+fn profile_has_increased_memory_limit(data: &[u8]) -> bool {
+    let Some(start) = data.windows(6).position(|w| w == b"<plist") else {
+        return false;
+    };
+    let Some(end) = data.windows(8).rposition(|w| w == b"</plist>").map(|p| p + 8) else {
+        return false;
+    };
+    if start >= end {
+        return false;
+    }
+    let Ok(v) = plist::Value::from_reader_xml(&data[start..end]) else {
+        return false;
+    };
+    v.as_dictionary()
+        .and_then(|d| d.get("Entitlements"))
+        .is_some_and(plist_has_increased_memory)
+}
+
+/// 流式扫描 Mach-O `LC_CODE_SIGNATURE` 中的嵌入 XML Entitlements（零大文件读入内存）。
+fn macho_has_increased_memory_limit(path: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut head = [0u8; 32];
+    if f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let mut slice_off: u64 = 0;
+    if head[0..4] == [0xca, 0xfe, 0xba, 0xbe] || head[0..4] == [0xca, 0xfe, 0xba, 0xbf] {
+        let is_64 = head[3] == 0xbf;
+        let n = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
+        if n == 0 || n > 32 {
+            return false;
+        }
+        let stride = if is_64 { 32 } else { 20 };
+        let mut table = vec![0u8; stride * n];
+        if f.seek(SeekFrom::Start(8)).is_err() || f.read_exact(&mut table).is_err() {
+            return false;
+        }
+        let mut first_off = None;
+        let mut arm64_off = None;
+        for i in 0..n {
+            let off = i * stride;
+            let cpu = u32::from_be_bytes(table[off..off + 4].try_into().unwrap());
+            let so = if is_64 {
+                u64::from_be_bytes(table[off + 8..off + 16].try_into().unwrap())
+            } else {
+                u32::from_be_bytes(table[off + 8..off + 12].try_into().unwrap()) as u64
+            };
+            if first_off.is_none() {
+                first_off = Some(so);
+            }
+            if cpu == 0x0100_000c {
+                arm64_off = Some(so);
+                break;
+            }
+        }
+        slice_off = match arm64_off.or(first_off) {
+            Some(o) => o,
+            None => return false,
+        };
+        if f.seek(SeekFrom::Start(slice_off)).is_err() || f.read_exact(&mut head).is_err() {
+            return false;
+        }
+    }
+    if head[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
+        return false;
+    }
+    let ncmds = u32::from_le_bytes(head[16..20].try_into().unwrap());
+    let sizeofcmds = u32::from_le_bytes(head[20..24].try_into().unwrap()) as usize;
+    if ncmds > 4096 || sizeofcmds > 4 * 1024 * 1024 {
+        return false;
+    }
+    let mut cmds = vec![0u8; sizeofcmds];
+    if f.read_exact(&mut cmds).is_err() {
+        return false;
+    }
+    let mut sig_off: Option<u64> = None;
+    let mut off = 0usize;
+    for _ in 0..ncmds {
+        if off + 8 > cmds.len() {
+            break;
+        }
+        let cmd = u32::from_le_bytes(cmds[off..off + 4].try_into().unwrap());
+        let cmdsize = u32::from_le_bytes(cmds[off + 4..off + 8].try_into().unwrap()) as usize;
+        if cmdsize < 8 || off + cmdsize > cmds.len() {
+            break;
+        }
+        if cmd == 0x1d && cmdsize >= 16 {
+            let dataoff = u32::from_le_bytes(cmds[off + 8..off + 12].try_into().unwrap()) as u64;
+            sig_off = Some(slice_off.saturating_add(dataoff));
+            break;
+        }
+        off += cmdsize;
+    }
+    let Some(sb_base) = sig_off else {
+        return false;
+    };
+    let mut sb_hdr = [0u8; 12];
+    if f.seek(SeekFrom::Start(sb_base)).is_err() || f.read_exact(&mut sb_hdr).is_err() {
+        return false;
+    }
+    let sb_magic = u32::from_be_bytes(sb_hdr[0..4].try_into().unwrap());
+    let sb_count = u32::from_be_bytes(sb_hdr[8..12].try_into().unwrap()) as usize;
+    if sb_magic != 0xfade_0cc0 || sb_count == 0 || sb_count > 128 {
+        return false;
+    }
+    let mut idx_buf = vec![0u8; sb_count * 8];
+    if f.read_exact(&mut idx_buf).is_err() {
+        return false;
+    }
+    for i in 0..sb_count {
+        let blob_off = u32::from_be_bytes(idx_buf[i * 8 + 4..i * 8 + 8].try_into().unwrap()) as u64;
+        let mut sub_hdr = [0u8; 8];
+        if f.seek(SeekFrom::Start(sb_base.saturating_add(blob_off))).is_err()
+            || f.read_exact(&mut sub_hdr).is_err()
+        {
+            continue;
+        }
+        let sub_magic = u32::from_be_bytes(sub_hdr[0..4].try_into().unwrap());
+        let sub_len = u32::from_be_bytes(sub_hdr[4..8].try_into().unwrap()) as usize;
+        if sub_magic == 0xfade_7171 && sub_len > 8 && sub_len <= 1024 * 1024 {
+            let mut xml = vec![0u8; sub_len - 8];
+            if f.read_exact(&mut xml).is_ok() {
+                if let Ok(v) = plist::Value::from_reader_xml(xml.as_slice()) {
+                    if plist_has_increased_memory(&v) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 检测 `.app` / `.appex` 是否声明 `com.apple.developer.kernel.increased-memory-limit`。
+pub fn bundle_needs_increased_memory_limit(bundle_dir: &Path) -> bool {
+    if !bundle_dir.is_dir() {
+        return false;
+    }
+    // 1. 主可执行文件内嵌 Mach-O 代码签名 Entitlements
+    if let Ok(info_bytes) = std::fs::read(bundle_dir.join("Info.plist")) {
+        if let Ok(info) = plist::from_bytes::<plist::Value>(&info_bytes) {
+            if let Some(exec) = info
+                .as_dictionary()
+                .and_then(|d| d.get("CFBundleExecutable"))
+                .and_then(plist::Value::as_string)
+                .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
+            {
+                if macho_has_increased_memory_limit(&bundle_dir.join(exec)) {
+                    return true;
+                }
+            }
+        }
+    }
+    // 2. 包内原有 embedded.mobileprovision
+    if let Ok(raw) = std::fs::read(bundle_dir.join("embedded.mobileprovision")) {
+        if profile_has_increased_memory_limit(&raw) {
+            return true;
+        }
+    }
+    // 3. 包根目录附带的 *.entitlements plist
+    if let Ok(entries) = std::fs::read_dir(bundle_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("entitlements") {
+                if let Ok(raw) = std::fs::read(&p) {
+                    if let Ok(v) = plist::from_bytes::<plist::Value>(&raw) {
+                        if plist_has_increased_memory(&v) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 fn profile_entitlements(data: &[u8]) -> Result<String,String> {
     let start=data.windows(6).position(|w|w==b"<plist").ok_or("invalid provisioning profile")?;
     let end=data.windows(8).rposition(|w|w==b"</plist>").ok_or("invalid provisioning profile")?+8;
@@ -163,7 +352,18 @@ fn profile_entitlements(data: &[u8]) -> Result<String,String> {
 pub async fn install_bundle(addr: Option<SocketAddr>, path: String) -> Result<(), String> {
     let opts = phone::ConnectOptions::from_env();
     let expected_team = crate::env::var("EXPECTED_TEAM");
-    let res = install_bundle_inproc(addr, &opts, expected_team.as_deref(), &path, |v| event(v)).await?;
+    let last_pct = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let res = install_bundle_inproc(addr, &opts, expected_team.as_deref(), &path, |v| {
+        if v.get("event").and_then(Value::as_str) == Some("progress") {
+            if let Some(pct) = v.get("percent").and_then(Value::as_u64) {
+                if last_pct.swap(pct, std::sync::atomic::Ordering::Relaxed) == pct {
+                    return;
+                }
+            }
+        }
+        event(v);
+    })
+    .await?;
     event(res);
     Ok(())
 }
@@ -300,6 +500,27 @@ pub async fn install_bundle_inproc(
         if let Some(bid) = b.bundle_identifier() {
             if let Some(appid) = ids.iter().find(|a| a.identifier == bid) {
                 use isideload::dev::app_ids::AppIdsApi;
+                let wants_high_mem = bundle_needs_increased_memory_limit(&b.bundle_dir);
+                if wants_high_mem {
+                    on_event(json!({
+                        "event": "info",
+                        "detail": "enabling_increased_memory_limit",
+                        "bundle_id": bid
+                    }));
+                    if let Err(e) = session.add_increased_memory_limit(&team, appid).await {
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open("increased-memory-error.private.log")
+                        {
+                            let _ = writeln!(f, "{e:?}");
+                        }
+                    }
+                }
                 let profile = session
                     .download_team_provisioning_profile(&team, appid, None)
                     .await
@@ -319,6 +540,17 @@ pub async fn install_bundle_inproc(
                         "profile_download_failed".to_string()
                     })?;
                 let profile_bytes: &[u8] = profile.encoded_profile.as_ref();
+                if wants_high_mem {
+                    on_event(json!({
+                        "event": "info",
+                        "detail": if profile_has_increased_memory_limit(profile_bytes) {
+                            "increased_memory_limit_granted"
+                        } else {
+                            "increased_memory_limit_missing"
+                        },
+                        "bundle_id": bid
+                    }));
+                }
                 std::fs::write(b.bundle_dir.join("embedded.mobileprovision"), profile_bytes)
                     .map_err(phone::dbg)?;
                 settings
@@ -369,6 +601,70 @@ mod tests {
         assert_eq!(registration_name("", "iPad16,2"), "iPad16,2");
         assert_eq!(registration_name(" ", ""), "iOS Device");
         assert_eq!(registration_name("My iPhone", "iPhone17,1"), "My iPhone");
+    }
+    #[test]
+    fn detects_increased_memory_entitlement_from_macho_and_profile() {
+        let dir = std::env::temp_dir().join(format!("airdock-imem-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("Info.plist"),
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>CFBundleExecutable</key><string>Andarium</string>
+</dict></plist>"#,
+        )
+        .unwrap();
+
+        // 构造最小合法 ARM64 Mach-O + LC_CODE_SIGNATURE + SuperBlob + CSMAGIC_EMBEDDED_ENTITLEMENTS
+        let xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+</dict></plist>"#;
+        let sub_len = (8 + xml.len()) as u32;
+        let sb_len = 12 + 8 + sub_len;
+        let dataoff: u32 = 32 + 16; // header(32) + LC_CODE_SIGNATURE(16)
+        let mut macho = Vec::new();
+        macho.extend_from_slice(&[0xcf, 0xfa, 0xed, 0xfe]); // MH_MAGIC_64
+        macho.extend_from_slice(&0x0100_000cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        macho.extend_from_slice(&0u32.to_le_bytes());
+        macho.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+        macho.extend_from_slice(&1u32.to_le_bytes()); // ncmds = 1
+        macho.extend_from_slice(&16u32.to_le_bytes()); // sizeofcmds = 16
+        macho.extend_from_slice(&0u32.to_le_bytes());
+        macho.extend_from_slice(&0u32.to_le_bytes());
+        // LC_CODE_SIGNATURE
+        macho.extend_from_slice(&0x1du32.to_le_bytes());
+        macho.extend_from_slice(&16u32.to_le_bytes());
+        macho.extend_from_slice(&dataoff.to_le_bytes());
+        macho.extend_from_slice(&sb_len.to_le_bytes());
+        // SuperBlob (BE)
+        macho.extend_from_slice(&0xfade_0cc0u32.to_be_bytes());
+        macho.extend_from_slice(&sb_len.to_be_bytes());
+        macho.extend_from_slice(&1u32.to_be_bytes());
+        // Index entry (slot 5 = entitlements, offset 20)
+        macho.extend_from_slice(&5u32.to_be_bytes());
+        macho.extend_from_slice(&20u32.to_be_bytes());
+        // Entitlements blob
+        macho.extend_from_slice(&0xfade_7171u32.to_be_bytes());
+        macho.extend_from_slice(&sub_len.to_be_bytes());
+        macho.extend_from_slice(xml);
+
+        std::fs::write(dir.join("Andarium"), &macho).unwrap();
+        assert!(super::bundle_needs_increased_memory_limit(&dir));
+
+        // 换成无大内存权限的普通可执行文件
+        std::fs::write(dir.join("Andarium"), &[0xcf, 0xfa, 0xed, 0xfe, 0, 0, 0, 0]).unwrap();
+        assert!(!super::bundle_needs_increased_memory_limit(&dir));
+
+        // 兜底：通过 embedded.mobileprovision 检测
+        std::fs::write(
+            dir.join("embedded.mobileprovision"),
+            br#"CMS<plist version="1.0"><dict><key>Entitlements</key><dict><key>com.apple.developer.kernel.increased-memory-limit</key><true/></dict></dict></plist>"#,
+        )
+        .unwrap();
+        assert!(super::bundle_needs_increased_memory_limit(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -30,7 +30,39 @@ if [ -f /etc/config/altkeeper ] && [ ! -f /etc/airdock/.migrated ]; then
     touch /etc/airdock/.migrated
 fi
 
-# 4. 刷新 LuCI 缓存并启用单实例 AirDock
+# 4. 幂等配置 uhttpd 同源流式上传反代前缀（/airdock-stream -> AirDock），避免跨端口与 CSP 阻断
+if [ -f /etc/config/uhttpd ]; then
+    ad_bind="$(uci -q get airdock.main.bind)"
+    ad_port="$(uci -q get airdock.main.port)"
+    [ -z "$ad_bind" ] || [ "$ad_bind" = "0.0.0.0" ] && ad_bind="127.0.0.1"
+    [ -z "$ad_port" ] && ad_port="8787"
+    target="/airdock-stream=http://${ad_bind}:${ad_port}"
+    existing="$(uci -q get uhttpd.main.proxy_prefix || true)"
+    need_reload=0
+    for item in $existing; do
+        case "$item" in
+            /airdock-stream=*)
+                if [ "$item" != "$target" ]; then
+                    uci -q del_list "uhttpd.main.proxy_prefix=$item"
+                    need_reload=1
+                fi
+                ;;
+        esac
+    done
+    case " $existing " in
+        *" $target "*) ;;
+        *)
+            uci -q add_list "uhttpd.main.proxy_prefix=$target"
+            need_reload=1
+            ;;
+    esac
+    if [ "$need_reload" = 1 ]; then
+        uci -q commit uhttpd
+        /etc/init.d/uhttpd reload >/dev/null 2>&1 || true
+    fi
+fi
+
+# 5. 刷新 LuCI 缓存并启用单实例 AirDock
 /etc/init.d/airdock enable
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*.json
 rm -rf /tmp/luci-modulecache/*
