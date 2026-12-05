@@ -1,5 +1,6 @@
 //! AirDock: 面向 OpenWrt / iStoreOS 软路由的轻量 iOS 本地签发、无线自动续签与远程 JIT 管家。
 //!
+//!   airdock daemon [--bind ip:port] [--data dir] [--adi-runtime dir]
 //!   airdock phone [--phone ip:port]                    读取设备上的描述文件
 //!   airdock pair-usb [file]                            通过 USB 创建远程配对文件
 //!   airdock login <apple-id>                           登录并保存 Apple 账号
@@ -11,23 +12,34 @@
 //!   airdock serve [--bind ip:port] [--pin PIN] [--dir dir] [--phone ip:port]
 //!   airdock version
 
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+mod adi_local;
 mod apple;
+mod backups;
+mod config;
+mod daemon;
 mod device_lock;
 mod env;
+mod events;
 mod manager;
 mod phone;
 mod profile;
 mod profile_cleanup;
+mod queue;
+mod registry;
+mod scheduler;
 mod web;
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use phone::dbg;
 
 const PAIRING_FILE: &str = "rp-pairing.plist";
 
-const USAGE: &str = "usage: airdock <phone|pair-usb|login|apps|renew|profile-remove|\
+const USAGE: &str = "usage: airdock <daemon|phone|pair-usb|login|apps|renew|profile-remove|\
                      profile-restore|profile-cleanup-restore|serve|version> [options]";
 
 /// `profile-remove` 备份移除前描述文件的目录（兼容原目录名）。
@@ -45,16 +57,25 @@ fn phone_addr(opt: Option<String>) -> Result<Option<SocketAddr>, String> {
         .transpose()
 }
 
+/// 按显式连接参数连接设备（供进程内调度器与 CLI 共用）。
+async fn open_phone_with(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<phone::PhoneLink, String> {
+    let (found, link) = phone::connect_auto_with(addr, PAIRING_FILE, opts, &mut *say).await?;
+    if addr != Some(found) {
+        say(&format!("Device found at {found}"));
+    }
+    Ok(link)
+}
+
 /// Si collega al telefono, all'indirizzo indicato o a quello trovato in rete.
 async fn open_phone(
     addr: Option<SocketAddr>,
-    say: &mut dyn FnMut(&str),
+    say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<phone::PhoneLink, String> {
-    let (found, link) = phone::connect_auto(addr, PAIRING_FILE, &mut *say).await?;
-    if addr != Some(found) {
-        say(&format!("Telefono trovato a {found}"));
-    }
-    Ok(link)
+    open_phone_with(addr, &phone::ConnectOptions::from_env(), say).await
 }
 
 /// Legge e interpreta tutti i profili presenti sul telefono.
@@ -142,19 +163,30 @@ async fn cmd_apps() -> Result<(), String> {
     Ok(())
 }
 
-async fn cmd_renew(
+pub async fn cmd_renew(
     addr: Option<SocketAddr>,
     dry_run: bool,
     force: bool,
     min_days: i64,
-    say: &mut dyn FnMut(&str),
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<(), String> {
+    cmd_renew_with(addr, &phone::ConnectOptions::from_env(), dry_run, force, min_days, say).await
+}
+
+pub async fn cmd_renew_with(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+    dry_run: bool,
+    force: bool,
+    min_days: i64,
+    say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<(), String> {
     let acc = apple::load_account(Path::new("."))?;
     let _device_operation = device_lock::acquire()?;
     let team_id = acc.team_id.clone().ok_or("team not saved: sign in again")?;
 
     say("Connecting to the phone...");
-    let (found_addr, mut link) = phone::connect_auto(addr, PAIRING_FILE, &mut *say).await?;
+    let (found_addr, mut link) = phone::connect_auto_with(addr, PAIRING_FILE, opts, &mut *say).await?;
     let raw_before = link.misagent.copy_all().await.map_err(dbg)?;
     let profiles:Vec<_> = raw_before.iter().filter_map(|raw|profile::parse(raw)).collect();
     let installed = phone::installed_bundle_ids(&mut link).await?;
@@ -234,7 +266,7 @@ async fn cmd_renew(
         say(&format!("      nuovo profilo valido fino al {}", new.date_expire.to_xml_format()));
         let bytes: Vec<u8> = new.encoded_profile.into();
         say("      reconnecting to the phone for installation...");
-        let mut link = open_phone(Some(found_addr), &mut *say).await?;
+        let mut link = open_phone_with(Some(found_addr), opts, &mut *say).await?;
         link.misagent.install(bytes.clone()).await.map_err(dbg)?;
         replacements.push(bytes);
         say("      installed on the phone");
@@ -243,7 +275,7 @@ async fn cmd_renew(
 
     if !dry_run && done > 0 {
         say("Final check on the phone:");
-        let mut link = open_phone(Some(found_addr), &mut *say).await?;
+        let mut link = open_phone_with(Some(found_addr), opts, &mut *say).await?;
         if replacements.len()!=expected_renewals {return Err("renewal_verification_failed".into());}
         profile_cleanup::cleanup(&mut link,&raw_before,&replacements,&team_id,&installed,&expected_udid,
             Path::new("profile-backups"),say).await.map_err(|e| {
@@ -302,14 +334,22 @@ async fn cmd_profile_restore(addr: Option<SocketAddr>, file: Option<String>) -> 
     Ok(())
 }
 
-#[tokio::main]
-async fn main() -> Result<(), String> {
+fn main() -> Result<(), String> {
+    // 显式指定 2 MiB 工作线程栈，避免 musl 默认 128 KiB 线程栈在深层异步状态机下溢出。
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(2 * 1024 * 1024)
+        .build()
+        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), String> {
+    #[allow(deprecated)]
     rustls::crypto::ring::default_provider()
         .install_default()
         .ok();
     isideload::init().map_err(dbg)?;
-    // RUST_LOG=debug mostra i messaggi delle librerie. Attenzione: a livello debug
-    // idevice stampa anche le chiavi del pairing: non usarlo su log condivisi.
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
         .init();
@@ -328,6 +368,15 @@ async fn main() -> Result<(), String> {
     };
 
     match cmd.as_str() {
+        "daemon" => {
+            let bind_ov = opt("--bind")
+                .map(|s| s.parse::<SocketAddr>().map_err(|e| format!("invalid --bind: {e}")))
+                .transpose()?;
+            let data_ov = opt("--data").map(PathBuf::from);
+            let runtime_ov = opt("--adi-runtime").map(PathBuf::from);
+            let cfg = config::load_daemon_config(bind_ov, data_ov, runtime_ov)?;
+            daemon::run(cfg).await
+        }
         "inspect-device" => manager::report_result(manager::inspect_device(phone_addr(opt("--phone"))?).await),
         "renew-device" => manager::report_result(manager::renew_device(phone_addr(opt("--phone"))?).await),
         "probe-device" => manager::report_result(manager::probe_device(phone_addr(opt("--phone"))?.ok_or("missing device address")?).await),

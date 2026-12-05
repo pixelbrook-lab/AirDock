@@ -1,0 +1,708 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>AirDock · iOS 侧载与续签中枢</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f4f5f7; --card: #ffffff; --text: #1b1f24; --muted: #5b6673; --line: #dfe3e8;
+    --accent: #0a6cff; --accent-text: #ffffff;
+    --ok: #12805c; --ok-bg: #e2f5ec; --soon: #9a6700; --soon-bg: #fff3d1;
+    --urgent: #b42318; --urgent-bg: #fde7e4; --track: #e6e9ee;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #101418; --card: #191f26; --text: #e8ecf1; --muted: #9aa6b3; --line: #2b3440;
+      --accent: #4c9aff; --accent-text: #0b1220;
+      --ok: #4cc79b; --ok-bg: #12352a; --soon: #f0b429; --soon-bg: #3a2e0f;
+      --urgent: #ff8a7a; --urgent-bg: #3d1a17; --track: #26303b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  main { max-width: 1440px; margin: 0 auto; padding: clamp(16px, 2.5vw, 32px); }
+  .dashboard { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(320px, 1fr); gap: 20px; align-items: start; }
+  .dashboard-column { display: grid; gap: 20px; min-width: 0; }
+  .dashboard .card { margin: 0; min-width: 0; }
+  .row > * { min-width: 0; }
+  .grow, .muted { overflow-wrap: anywhere; }
+  button { max-width: 100%; white-space: normal; }
+  @media (max-width: 800px) {
+    .dashboard { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+    .dashboard-column { gap: 16px; }
+  }
+  h1 { font-size: 1.4rem; margin: 8px 0 2px; }
+  .sub { color: var(--muted); margin: 0 0 16px; }
+  .card {
+    background: var(--card); border: 1px solid var(--line); border-radius: 14px;
+    padding: 16px; margin: 0 0 14px;
+  }
+  .card h2 { font-size: 1.05rem; margin: 0 0 10px; }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .grow { flex: 1 1 auto; }
+  .pill {
+    display: inline-block; padding: 3px 11px; border-radius: 999px; font-weight: 600;
+    font-size: .9rem; background: var(--track); color: var(--muted);
+  }
+  .pill.ok { background: var(--ok-bg); color: var(--ok); }
+  .pill.bad { background: var(--urgent-bg); color: var(--urgent); }
+  .muted { color: var(--muted); font-size: .92rem; }
+  .banner {
+    border-radius: 10px; padding: 10px 12px; margin: 10px 0 0; background: var(--soon-bg);
+    color: var(--soon); font-size: .95rem;
+  }
+  .banner.bad { background: var(--urgent-bg); color: var(--urgent); }
+  .banner.good { background: var(--ok-bg); color: var(--ok); }
+  ul.plain { list-style: none; margin: 0; padding: 0; }
+  ul.plain li { padding: 10px 0; border-top: 1px solid var(--line); }
+  ul.plain li:first-child { border-top: 0; padding-top: 0; }
+  .app-name { font-weight: 600; word-break: break-all; }
+  .bar { height: 8px; border-radius: 6px; background: var(--track); overflow: hidden; margin-top: 6px; }
+  .bar > span { display: block; height: 100%; border-radius: 6px; background: var(--ok); }
+  li.soon .bar > span { background: var(--soon); }
+  li.urgent .bar > span { background: var(--urgent); }
+  li.soon .when { color: var(--soon); } li.urgent .when { color: var(--urgent); }
+  button {
+    font: inherit; font-weight: 600; border-radius: 10px; padding: 10px 14px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--card); color: var(--text);
+  }
+  button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+  input[type=file] { display:block; width:100%; font:inherit; color:var(--muted); padding:4px; }
+  input[type=file]::file-selector-button { font:inherit; font-weight:600; padding:10px 14px; margin-right:12px; border:1px solid var(--accent); border-radius:10px; background:var(--accent); color:var(--accent-text); cursor:pointer; }
+  input[type=file]:focus-visible { outline:2px solid var(--accent); outline-offset:4px; border-radius:10px; }
+  #ipa-drop { background:var(--bg); }
+  #ipa-drop label { margin:0 0 10px; }
+  p { margin:10px 0; }
+  summary { cursor:pointer; padding:6px 0; }
+  .muted { line-height:1.65; }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  label { display: block; font-weight: 600; margin: 10px 0 4px; }
+  label.check { font-weight: 400; display: flex; gap: 8px; align-items: flex-start; margin: 8px 0; }
+  input[type=text], input[type=password], input[type=email], input[type=tel], input[type=number], select {
+    width: 100%; font: inherit; padding: 10px 12px; border-radius: 10px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text);
+  }
+  input.code { font-size: 1.4rem; letter-spacing: .3em; text-align: center; max-width: 12ch; }
+  pre.log {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; overflow-x: auto;
+    max-height: 240px; overflow-y: auto; margin: 10px 0 0; white-space: pre-wrap; word-break: break-word;
+  }
+  .hist .ico { width: 1.4em; display: inline-block; }
+  [hidden] { display: none !important; }
+  footer { color: var(--muted); font-size: .85rem; text-align: center; margin-top: 20px; }
+.advanced { margin-top:14px; border-top:1px solid var(--line); padding-top:12px; }
+summary { cursor:pointer; color:var(--muted); font-weight:600; }
+.advanced[open]>summary { margin-bottom:12px; }
+.file-input { display:block; width:100%; margin:12px 0; color:var(--muted); }
+.file-input::file-selector-button { font:inherit; font-weight:600; padding:10px 16px; border:1px solid var(--line); border-radius:10px; background:var(--card); color:var(--text); margin-right:10px; cursor:pointer; }
+.renew-settings { border-top:1px solid var(--line); margin-top:18px; padding-top:18px; }
+.record-line { display:flex; align-items:flex-start; gap:10px; }
+.record-line input { width:auto; flex:0 0 auto; margin-top:5px; }
+.record-body { min-width:0; flex:1; overflow-wrap:anywhere; }
+#records-filter { width:auto; flex:1; }
+</style>
+</head>
+<body>
+<main>
+  <h1>AirDock</h1>
+  <p class="sub">无线安装与自动续签，让 iPhone 和 iPad 应用持续可用。</p>
+
+  <div class="banner bad" id="no-pairing" hidden>
+    缺少设备配对文件。请先通过 USB 完成一次远程配对。
+  </div>
+
+<div class="dashboard"><div class="dashboard-column dashboard-primary"><section class="card">
+    <h2>Apple ID</h2>
+    <div id="account-info" hidden>
+      <div class="row">
+        <span class="grow"><strong id="acc-id"></strong><br><span class="muted" id="acc-pw"></span></span>
+        <button id="btn-change" type="button">更换账户</button>
+      </div>
+    </div>
+    <form id="login-form" autocomplete="off" hidden>
+      <label for="apple-id">Apple 账户（邮箱）</label>
+      <input id="apple-id" type="email" autocomplete="username" inputmode="email" autocapitalize="off" spellcheck="false">
+      <label for="apple-pw">密码</label>
+      <input id="apple-pw" type="password" autocomplete="current-password" autocapitalize="off" spellcheck="false">
+      <label class="check"><input type="checkbox" id="show-pw"> 显示密码</label>
+      <label class="check"><input type="checkbox" id="save-pw" checked>
+        <span>在此服务器保存密码，用于自动续期<br>
+        <span class="muted">密码以明文保存在仅限管理员访问的服务器文件中。</span></span></label>
+      <button class="primary" id="btn-login" type="submit">登录</button>
+      <p class="muted">登录失败后请勿连续重试，以免触发 Apple 临时限制。</p>
+    </form>
+    <form id="code-form" autocomplete="off" hidden>
+      <div class="banner good">Apple 已向你的设备发送 6 位验证码。</div>
+      <div class="banner bad" id="code-error" hidden></div>
+      <label for="code">验证码</label>
+      <input id="code" class="code" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code">
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="btn-code" type="submit">提交验证码</button>
+        <button id="btn-resend" type="button">重新发送验证码</button>
+      </div>
+    </form>
+    <div class="banner" id="login-msg" hidden></div>
+  </section><section class="card" aria-live="polite">
+    <h2>iOS 设备连接状态</h2>
+    <div class="row">
+      <span class="pill" id="phone-pill">正在检查…</span>
+      <span class="grow" id="device-simple"></span>
+      </div><details class="advanced"><summary>连接设置与诊断</summary><div class="row"><span class="muted grow" id="phone-addr"></span><button id="btn-check" type="button">重新检查</button>
+    </div>
+    <div class="banner bad" id="phone-error" hidden></div>
+    <div style="margin-top:14px">
+      <div class="row"><button id="network-auto" type="button">自动识别 iOS 设备</button><button id="network-scan" type="button">刷新 WireGuard 设备</button></div>
+      <p id="network-message" class="muted" role="status"></p>
+      <label for="network-device">WireGuard 候选地址</label><select id="network-device"></select>
+      <button id="network-select" type="button" style="margin-top:10px">验证并使用此设备</button>
+      <p class="muted">列出所有 WireGuard 接口。WG 监听端口与 iOS 设备连接端口不同；安装前需通过配对验证。</p>
+    </div>
+    </details>
+  </section><section class="card">
+    <h2>应用与自动续签</h2>
+    <p class="muted" id="apps-empty" hidden></p>
+    <ul class="plain" id="apps"></ul>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" id="btn-due" type="button">续期即将到期的应用</button>
+      <button id="btn-all" type="button">立即续期全部应用</button>
+    </div>
+    <p class="muted" id="renew-hint" style="margin:8px 0 0"></p>
+    <div class="banner" id="renew-feedback" role="status" hidden></div>
+    <div id="job" hidden>
+      <div class="banner" id="job-status"></div>
+      <pre class="log" id="job-log"></pre>
+    </div>
+  <div class="renew-settings">
+ <h2>自动续期 <span class="pill ok" id="auto-state">已启用</span></h2>
+ <p class="muted" id="auto-policy">正在读取后台设置…</p>
+ <details class="advanced"><summary>自动续签设置</summary><form id="auto-form">
+  <label for="auto-device">设备</label><select id="auto-device"></select>
+  <label for="auto-mode">自动续签依据</label>
+  <select id="auto-mode"><option value="due">倒计时：剩余有效期不足指定天数</option><option value="elapsed">间隔：距上次签名超过指定天数</option></select>
+  <label for="auto-days" id="auto-days-label">剩余有效期阈值（天）</label>
+  <input id="auto-days" type="number" min="0" max="30" step="any" required inputmode="decimal">
+  <label><input id="auto-device-enabled" type="checkbox" checked> 自动续签此设备</label>
+  <label for="auto-probe" hidden>兼容旧版探测间隔</label>
+  <input id="auto-probe" hidden type="number" min="15" max="3600" step="1" required inputmode="numeric">
+  <p class="muted">事件监听始终常驻；签名组件按需唤醒。设备持续在线时，由续签时间调度唤醒。间隔从设备当前签名的生成时间计算，不会因反复识别或重启重新计时；多个应用取较早的签名时间。</p>
+  <div class="row" style="margin-top:12px"><button class="primary" id="auto-save" type="submit">保存并生效</button><button id="auto-run" type="button">立即识别并检查规则</button></div>
+  <p class="muted">设备未连接时等待重现；失败只冷却该设备，不改成功时间。暂停自动续签仍会保留设备探测。</p>
+  <div class="banner" id="auto-feedback" hidden></div>
+ </form></details>
+ <p id="auto-message">等待首次检查</p><ul class="plain" id="auto-devices-status"></ul>
+ <details class="advanced"><summary>调度详情</summary><div class="muted">上次检查：<span id="auto-last">暂无</span><br>下次检查：<span id="auto-next">暂无</span><br>上次自动续期成功：<span id="auto-success">暂无</span><br>后台累计执行：<span id="auto-count">0</span> 次</div>
+ </details><p class="muted">iOS 设备需连接 Wi-Fi。在外还需连接 WireGuard；连接 Wi-Fi 本身不代表服务器一定能访问设备。</p>
+</div></section></div><div class="dashboard-column dashboard-settings"><section class="card">
+    <h2>无线安装</h2>
+    <p class="muted">选择或拖入 IPA。先检查空间，再上传；设备离线时进入等待队列。安装结束后清理文件，仅保留记录。</p>
+    <fieldset style="border:0;padding:0;margin:12px 0"><legend style="font-weight:600">安装到</legend><div id="install-targets"></div><p class="muted">可选择多台已配对设备；离线设备上线后再安装。</p></fieldset>
+    <div id="ipa-drop" style="border:2px dashed var(--line);border-radius:12px;padding:20px;text-align:center">
+      <label for="ipa-file">选择 IPA 文件</label>
+      <input id="ipa-file" type="file" accept=".ipa" class="file-input"><span class="muted">支持选择或拖入 IPA 文件</span>
+    </div>
+    <p id="upload-feedback" class="muted" role="status"></p><details style="margin-top:12px"><summary>发布信息（可选）</summary><textarea id="release-info" maxlength="1024" rows="3" style="width:100%;font:inherit;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px"></textarea></details>
+    <button id="upload-cancel" type="button" hidden>取消上传</button>
+    <p class="muted" id="manager-space"></p>
+    <details><summary>安装设置</summary>
+      <form id="manager-settings">
+        <details class="advanced"><summary>设备备注</summary><div id="device-aliases"></div></details>
+        <input id="device-name" type="hidden" maxlength="80">
+        <label for="ipa-limit">单个 IPA 上限（MB）</label><input id="ipa-limit" type="number" min="16" max="4096" required>
+        <label for="queue-ttl">离线等待时间（小时）</label><input id="queue-ttl" type="number" min="1" max="24" required>
+        <button type="submit" style="margin-top:12px">保存安装设置</button>
+      </form>
+    </details>
+  </section><section class="card" id="service-records-card"><h2>服务动态与记录</h2>
+<div id="manager-notices" role="status"></div>
+<ul class="plain" id="active-service-records"></ul><p class="muted" id="active-records-empty">暂无进行中的任务</p><details class="advanced"><summary>历史记录 <span id="records-count"></span></summary><div class="row"><select id="records-filter" aria-label="记录类型"><option value="all">全部</option><option value="install">安装</option><option value="renew">续签</option></select><button id="records-select-all" type="button">选择可删除记录</button></div>
+<ul class="plain" id="service-records"></ul><p class="muted" id="records-empty">暂无记录</p>
+<nav class="row" id="records-pagination" aria-label="历史记录分页" style="flex-wrap:wrap;margin:12px 0">
+<button id="records-prev" type="button">上一页</button><span id="records-page-info" class="muted"></span><button id="records-next" type="button">下一页</button>
+<label for="records-jump" style="margin:0">跳至</label><input id="records-jump" type="number" min="1" value="1" style="width:76px" aria-label="跳转页码"><button id="records-go" type="button">跳页</button></nav>
+<details class="advanced"><summary>记录管理</summary><div class="row"><button id="records-delete" type="button">删除所选记录</button><button id="records-clear" type="button">清空历史记录</button></div><p class="muted">仅删除已结束的历史，不会取消等待或执行中的任务。</p></details>
+</details><div hidden><ul id="install-jobs"></ul><ul id="hist"></ul><p id="hist-empty"></p></div></section>
+<section class="card"><h2>描述文件备份</h2><p id="backups-summary" class="muted">正在读取备份…</p>
+<details id="backups-panel" class="advanced"><summary>备份管理与保留设置</summary>
+<p class="muted">按设备、签名团队和应用分别保留最近次数与最近天数内的备份，两者取并集。最新恢复批次及异常批次受保护；清理仅影响路由器备份，不删除设备上的签名。</p>
+<form id="backups-settings"><div class="row"><label>保留最近次数<input id="backup-count" type="number" min="1" max="100" value="3" required></label><label>保留最近天数<input id="backup-days" type="number" min="0" max="365" value="7" required></label></div><button type="submit">保存备份设置</button></form>
+<p id="backups-feedback" role="status"></p><div class="row"><button id="backups-prune" type="button">按规则清理旧备份</button><button id="backups-delete" type="button">清理所选可删除备份</button><button id="backups-clock" type="button" hidden>确认当前系统时间正确</button></div>
+<ul id="backup-rows" class="plain"></ul><nav class="row" aria-label="备份分页"><button id="backups-prev" type="button">上一页</button><span id="backups-page"></span><button id="backups-next" type="button">下一页</button></nav>
+<details class="advanced"><summary>备份维护记录</summary><ul id="backup-events" class="plain"></ul></details>
+</details></section></div></div>
+
+  <footer><details><summary>添加到 iPhone / iPad 主屏幕</summary><p>用 Safari 打开此页，点击共享按钮，选择“添加到主屏幕”。外出使用时需先连接回家 VPN。</p></details>仅通过家中网络或 WireGuard VPN 访问。</footer>
+</main>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let state = null, showForm = false, timer = null, sending = false;
+let autoDirty = false, autoSaving = false;
+
+async function api(path, body) {
+  const opt = body === undefined ? {} : {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "airdock" },
+    body: JSON.stringify(body),
+  };
+  const proxy = location.pathname.match(/^(.*\/(?:airdock|altkeeper)\/proxy)(?:\/|$)/);
+  const r = await fetch((proxy ? proxy[1] : "") + path, opt);
+  let j = {};
+  try { j = await r.json(); } catch (_) {}
+  if (!r.ok) throw new Error(j.error || ("错误 " + r.status));
+  return j;
+}
+
+function days(n) {
+  if (n < 0) return "已过期 " + (-n) + " 天";
+  if (n === 0) return "今天到期";
+  return "剩余 " + n + " 天";
+}
+
+function li(cls, ...kids) {
+  const e = document.createElement("li");
+  if (cls) e.className = cls;
+  kids.forEach((k) => e.append(k));
+  return e;
+}
+function span(text, cls) {
+  const e = document.createElement("span");
+  if (cls) e.className = cls;
+  e.textContent = text;
+  return e;
+}
+function div(cls, ...kids) {
+  const e = document.createElement("div");
+  if (cls) e.className = cls;
+  kids.forEach((k) => e.append(k));
+  return e;
+}
+
+function show(id, on) { $(id).hidden = !on; }
+function banner(id, text, cls) {
+  const e = $(id);
+  e.className = "banner" + (cls ? " " + cls : "");
+  e.textContent = tr(text) || "";
+  e.hidden = !text;
+}
+
+
+const messages = {"Another operation is already running: please wait for it to finish.": "另一个操作正在进行，请稍候。", "I cannot find the iPhone on the network. Is it on and connected to your home Wi-Fi?": "暂时无法连接 iOS 设备，请确认已连接 Wi-Fi；外出时还需连上家中 WireGuard。", "The iPhone no longer recognizes the pairing: set it up again over USB.": "设备不再认可配对，请通过 USB 重新配对。", "Incorrect Apple ID or password.": "Apple 账户或密码不正确。", "Apple is rate-limiting requests. Wait a while, then try once.": "Apple 已限制请求频率，请稍后再试。", "Sign-in canceled: the code did not arrive in time.": "登录已取消：未及时收到验证码。", "Nothing to renew": "当前无需续期", "Done": "已完成", "Connecting to the phone...": "正在连接设备…", "Signing in to Apple...": "正在登录 Apple…", "Nothing to renew: skipping Apple sign-in.": "无需续期，已跳过 Apple 登录。", "Invalid mode": "无效的操作模式", "Sign in with your Apple ID first and choose to save the password.": "请先登录 Apple 账户并选择保存密码。"};
+function tr(s) {
+ if (!s) return s;
+ if (messages[s]) return messages[s];
+ return s.replace(/Renewed (\d+) apps/g,'已续期 $1 个应用')
+ .replace(/Signed in successfully \(team ([^)]+)\). The password is saved for renewals./g,'登录成功（团队 $1），已保存续期密码。')
+ .replace(/(\d+) profiles on the phone, (\d+) for team (.+)/g,'设备共有 $1 个描述文件，其中 $2 个属于团队 $3')
+ .replace(/expires in (\d+) days, no renewal needed/g,'剩余 $1 天，无需续期')
+ .replace(/expires in (\d+) days, downloading a new profile\.\.\./g,'剩余 $1 天，正在下载新描述文件…')
+ .replace(/installed on the phone/g,'已安装到设备')
+ .replace(/reconnecting to the phone for installation\.\.\./g,'正在重新连接设备并写入签名…')
+ .replace(/Final check on the phone:/g,'正在读取设备，核对新签名：')
+ .replace(/nuovo profilo valido fino al /g,'新描述文件有效期至 ')
+ .replace(/Backed up (\d+) old profiles; verifying replacements before cleanup\.\.\./g,'已备份 $1 份旧描述文件，正在核对新签名并清理…')
+ .replace(/Cleaned (\d+) old profiles; new signatures verified\./g,'已清理 $1 份旧描述文件，新签名核对通过。')
+ .replace(/No superseded profiles to clean\./g,'没有需要清理的旧描述文件。')
+ .replace(/Profile cleanup stopped; attempted removals restored from backup\./g,'清理已停止，已从备份恢复尝试删除的旧描述文件。')
+ .replace(/Profile cleanup stopped; backup restore needs attention\./g,'清理已停止，备份恢复尚未确认，请检查设备连接。')
+ .replace(/App ID missing on Apple, registering the existing identifier\.\.\./g,'Apple 应用标识已失效，正在重新注册原标识…')
+ .replace(/App ID missing on Apple, WOULD REGISTER \(dry run\)/g,'Apple 应用标识缺失，将重新注册（只读预演）')
+ .replace(/no matching App ID on Apple, skipping/g,'Apple 账户中没有匹配的应用标识，已跳过');
+}
+function stamp(t) {return t ? new Date(t*1000).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false}) : '暂无';}
+function renderRenewalJob(job) {
+  show("job", !!job.kind && (job.running || job.ok === false));
+  if (job.kind === 'renewal' && !job.running) {
+    banner('renew-feedback',job.ok ? '续签已完成，已保存简短活动记录。' : '续签失败，请查看错误码和详情。',job.ok ? 'good' : 'bad');
+  }
+  if (job.kind) {
+    const st = $("job-status");
+    if (job.running) { st.className = "banner"; st.textContent = "正在续期，请等待操作完成…"; }
+    else if (job.ok) { st.className = "banner good"; st.textContent = "已完成。"; }
+    else { st.className = "banner bad"; st.textContent = "操作未成功，请查看日志末尾的原因。"; }
+    const log = $("job-log");
+    log.hidden = !job.running && job.ok === true;
+    const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 8;
+    log.textContent = job.lines.map(tr).join("\n");
+    if (atEnd) log.scrollTop = log.scrollHeight;
+  }
+
+}
+
+function render(s) {
+  renderManager(s.manager);
+  $("device-simple").textContent = s.manager?.device?.name || s.manager?.config?.default_device_name || "尚未识别设备";
+  renderNetwork(s.network);
+  const auto = s.automation || {};
+  $('auto-policy').textContent = '主路由事件监听常驻：设备活动触发识别，续签时间到达时唤醒检查。';
+  renderAutoDevices(auto, s.manager);
+  $('auto-run').disabled = !!auto.running || autoSaving;
+  $('auto-count').textContent = auto.run_count || 0;
+  $('auto-state').textContent = '事件监听';
+  $('auto-message').textContent = auto.message || '等待首次检查';
+  $('auto-last').textContent = stamp(auto.last_check);
+  $('auto-next').textContent = auto.running && !auto.next_check ? '当前任务结束后开始计时' : (auto.next_check ? stamp(auto.next_check) : '等待设备事件');
+  $('auto-success').textContent = stamp(auto.last_success);
+
+  state = s;
+  show("no-pairing", !s.pairing);
+
+  // iPhone
+  const pill = $("phone-pill"), p = s.phone;
+  if (p.checking) { pill.textContent = "正在检查…"; pill.className = "pill"; }
+  else if (p.reachable === true) { pill.textContent = "设备已连接"; pill.className = "pill ok"; }
+  else if (p.reachable === false) { pill.textContent = "设备未连接"; pill.className = "pill bad"; }
+  else { pill.textContent = "尚未检查"; pill.className = "pill"; }
+  $("phone-addr").textContent = p.reachable && p.address ? p.address : "";
+  const err = p.reachable === false ? p.error : "";
+  banner("phone-error", err, "bad");
+  $("phone-error").title = p.detail || "";
+
+  // App
+  const ul = $("apps");
+  ul.replaceChildren();
+  s.apps.forEach((a) => {
+    const pct = Math.max(4, Math.min(100, Math.round((Math.max(a.days, 0) / 7) * 100)));
+    const bar = div("bar", span(""));
+    bar.firstChild.style.width = pct + "%";
+    ul.append(li(a.level,
+      div("app-name", document.createTextNode(a.label)),
+      div("muted", span(days(a.days), "when"), document.createTextNode(" · " + a.expires.slice(0, 10))),
+      bar));
+  });
+  const empty = $("apps-empty");
+  if (!s.account.present) { empty.textContent = "登录 Apple 账户后查看应用。"; empty.hidden = false; }
+  else if (p.reachable === false) { empty.textContent = "设备不可连接，暂时无法读取应用。"; empty.hidden = false; }
+  else if (!s.apps.length && p.reachable === true) { empty.textContent = "未找到此 Apple 账户的应用。"; empty.hidden = false; }
+  else { empty.hidden = true; }
+
+  // Renewal buttons
+  const canRenew = s.account.present && s.account.password_saved && s.account.team && !s.busy;
+  $("btn-due").disabled = !canRenew;
+  $("btn-all").disabled = !canRenew;
+  $("btn-check").disabled = s.busy;
+  $("renew-hint").textContent = !s.account.present ? "请先登录 Apple 账户。"
+    : !s.account.password_saved ? "续期需要保存密码，请重新登录并勾选保存密码。"
+    : s.busy ? "正在处理…" : "";
+
+  renderRenewalJob(s.job);
+
+  // Apple ID
+  const phase = s.login.phase;
+  const working = phase === "working", needs = phase === "needs_code";
+  show("account-info", s.account.present && !showForm && !working && !needs);
+  if (s.account.present) {
+    $("acc-id").textContent = s.account.apple_id || "";
+    $("acc-pw").textContent = s.account.password_saved ? "已保存密码，可用于自动续期" : "尚未保存密码";
+  }
+  show("login-form", (!s.account.present || showForm || working || phase === "failed") && !needs);
+  $("btn-login").disabled = working || sending || (s.busy && !working);
+  $("btn-login").textContent = working ? "正在登录…" : "登录";
+  show("code-form", needs);
+  banner("code-error", needs ? s.login.code_error : "", "bad");
+  banner("login-msg", phase === "done" || phase === "failed" ? s.login.message : "",
+         phase === "done" ? "good" : "bad");
+  if (phase === "done" && showForm) showForm = false;
+
+  // Storico
+  const hist = $("hist");
+  hist.replaceChildren();
+  s.history.forEach((h) => {
+    hist.append(li("", div("", span(h.ok ? "✓" : "✗", "ico"), document.createTextNode(tr(h.summary))),
+      div("muted", document.createTextNode(h.when.replace('interfaccia web','\u7f51\u9875\u64cd\u4f5c')))));
+  });
+  $("hist-empty").hidden = s.history.length > 0;
+}
+
+async function refresh() {
+  clearTimeout(timer);
+  let fast = false;
+  try {
+    render(await api("/api/state"));
+    fast = state.busy || state.phone.checking || state.login.phase === "working" ||
+           state.login.phase === "needs_code" || state.job.running;
+  } catch (e) {
+    $("phone-pill").textContent = "服务暂不可访问";
+    $("phone-pill").className = "pill bad";
+    banner("phone-error", "无法连接服务器：" + e.message, "bad");
+  }
+  timer = setTimeout(refresh, fast ? 1500 : 15000);
+}
+
+async function act(fn, errId) {
+  try { await fn(); } catch (e) { banner(errId || "phone-error", e.message, "bad"); }
+  refresh();
+}
+
+function autoDayLabel() {
+  const elapsed = $('auto-mode').value === 'elapsed';
+  $('auto-days-label').textContent = elapsed ? '距上次签名的间隔（天）' : '剩余有效期阈值（天）';
+  $('auto-days').min = elapsed ? '0.01' : '0';
+}
+function renderAutoDevices(auto, manager) {
+  const devices = manager?.devices || [], select = $('auto-device');
+  const selected = select.value || manager?.config?.default_device_id;
+  if (JSON.stringify(devices.map(d=>[d.id,d.name,d.model])) !== select.dataset.rows) {
+    select.replaceChildren(...devices.map(d=>{ const o=document.createElement('option');o.value=d.id;o.textContent=d.name||d.model;return o; }));
+    select.dataset.rows=JSON.stringify(devices.map(d=>[d.id,d.name,d.model]));
+    if(devices.some(d=>d.id===selected))select.value=selected;
+  }
+  if(!autoDirty && !autoSaving) {
+    const r=auto.device_rules?.[select.value] || {mode:auto.mode==='always'?'elapsed':'due',days:auto.mode==='always'?(auto.interval_hours||24)/24:3,enabled:true};
+    $('auto-mode').value=r.mode;$('auto-days').value=r.days;$('auto-device-enabled').checked=r.enabled!==false;
+    $('auto-probe').value=auto.probe_seconds||60;autoDayLabel();
+  }
+  $('auto-save').disabled=autoSaving||!devices.length;
+  $('auto-devices-status').replaceChildren(...devices.map(d=>{
+    const row=auto.device_states?.[d.id]||{}, rule=auto.device_rules?.[d.id]||{mode:'due',days:3,enabled:true};
+    const li=document.createElement('li');const title=document.createElement('strong');title.textContent=d.name||d.model;
+    const detail=document.createElement('div');detail.className='muted';
+    const basis=rule.mode==='elapsed'?`距上次签名 ${rule.days} 天`:`剩余不超过 ${rule.days} 天`;
+    detail.textContent=`${row.online?'已识别':'等待设备'} · ${rule.enabled===false?'自动续签暂停':basis} · 最近查询 ${stamp(row.last_query)} · 最近签名 ${stamp(row.last_success)}`;
+    const message=document.createElement('div');message.textContent=row.message||'常驻探测等待识别';
+    const expiry=document.createElement('div');expiry.className='muted';const dates=(row.apps||[]).map(a=>a.expires_at).filter(Number.isFinite);expiry.textContent=dates.length?'最早到期：'+stamp(Math.min(...dates)):'';
+    li.append(title,detail,expiry,message);return li;
+  }));
+}
+$('auto-device').onchange=()=>{autoDirty=false;if(state)renderAutoDevices(state.automation||{},state.manager);};
+$('auto-mode').onchange=()=>{autoDirty=true;autoDayLabel();};
+$('auto-days').oninput=$('auto-probe').oninput=$('auto-device-enabled').onchange=()=>{autoDirty=true;};
+$('auto-form').onsubmit = async ev => {
+  ev.preventDefault();
+  autoSaving = true; $('auto-save').disabled = true;
+  try {
+    const r = await api('/api/automation/settings', {device_id:$('auto-device').value,mode:$('auto-mode').value,days:Number($('auto-days').value),probe_seconds:Number($('auto-probe').value),enabled:$('auto-device-enabled').checked});
+    autoDirty = false;
+    banner('auto-feedback', '设备规则已保存，常驻探测已唤醒。下次检查：' + stamp(r.automation.next_check), 'good');
+  } catch (e) { banner('auto-feedback', e.message, 'bad'); }
+  autoSaving = false; $('auto-save').disabled = false; refresh();
+};
+$('auto-run').onclick = () => act(async () => {
+  await api('/api/automation/run', {});
+  banner('auto-feedback', '已交给后台执行，无需保持页面打开。', 'good');
+}, 'auto-feedback');
+$("btn-check").onclick = () => act(() => api("/api/check", {}));
+async function startRenew(mode) {
+  $("btn-due").disabled = $("btn-all").disabled = true;
+  banner("renew-feedback", "正在提交续签任务…", "");
+  try {
+    await api("/api/renew", {mode});
+    banner("renew-feedback", "续签已开始，可以在下方查看结果。", "good");
+  } catch (e) { banner("renew-feedback", tr(e.message), "bad"); }
+  await refresh();
+}
+$("btn-due").onclick = () => startRenew("due");
+$("btn-all").onclick = () => startRenew("now");
+$("btn-change").onclick = () => { showForm = true; if (state) render(state); $("apple-id").focus(); };
+$("show-pw").onchange = (e) => { $("apple-pw").type = e.target.checked ? "text" : "password"; };
+
+$("login-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  sending = true; $("btn-login").disabled = true;
+  try {
+    await api("/api/login", {
+      apple_id: $("apple-id").value, password: $("apple-pw").value,
+      save_password: $("save-pw").checked,
+    });
+    $("apple-pw").value = "";
+  } catch (e) { banner("login-msg", e.message, "bad"); }
+  sending = false;
+  refresh();
+};
+
+$("code-form").onsubmit = async (ev) => {
+  ev.preventDefault();
+  try { await api("/api/login/code", { code: $("code").value }); $("code").value = ""; }
+  catch (e) { banner("code-error", e.message, "bad"); }
+  refresh();
+};
+$("btn-resend").onclick = () => act(() => api("/api/login/resend", {}), "code-error");
+
+refresh();
+</script>
+<script>
+let uploadId = null, uploadCancelled = false;
+let recordsState=null, recordsPage=1, recordsAnchor=null;
+const recordsPageSize=15;
+const selectedRecords=new Set();
+function drawRecords(m){
+ recordsState=m;if(!m)return;
+ const filter=$('records-filter').value;
+ const rows=m.jobs.map(j=>({kind:'install',id:'install:'+j.id,time:j.finished||j.created,title:(j.metadata?.name||j.filename)+' → '+(j.device_name||'原默认设备'),message:j.state==='installed'?'已完成':j.message,state:j.state,job:j,active:!terminalStates.has(j.state)}));
+ if(m.resident_activity){const r=m.resident_activity;rows.push({kind:'renew',id:'active:resident',time:r.time,title:'正在续签 · '+r.name,message:r.message,state:'signing',active:true});}
+ (m.renewal_records||[]).forEach(r=>rows.push({kind:'renew',id:r.id,time:Date.parse(r.when.slice(0,19).replace(' ','T')+'+08:00')/1000,title:r.ok?'续签检查完成':'续签失败',message:r.summary,state:r.ok?'installed':'failed',when:r.when,diagnostic:r.diagnostic,active:false}));
+ (m.activities||[]).forEach(r=>rows.push({kind:'renew',id:r.id,time:r.time,title:r.title+' · '+r.device_name,message:r.ok?'已完成':('错误码 '+r.error_code),diagnostic:r.ok?null:r.diagnostic,state:r.ok?'installed':'failed',active:false}));
+ rows.sort((a,b)=>Number(b.active)-Number(a.active)||b.time-a.time);
+ const list=$('service-records'),activeList=$('active-service-records');list.replaceChildren();activeList.replaceChildren();
+ const filtered=rows.filter(x=>filter==='all'||x.kind===filter), history=filtered.filter(x=>!x.active);
+ const pages=Math.max(1,Math.ceil(history.length/recordsPageSize));
+ if(recordsAnchor&&recordsPage>1){const at=history.findIndex(r=>r.id===recordsAnchor);if(at>=0)recordsPage=Math.floor(at/recordsPageSize)+1;}
+ recordsPage=Math.max(1,Math.min(recordsPage,pages));
+ let offset=(recordsPage-1)*recordsPageSize;
+ if(recordsAnchor&&recordsPage>1){const at=history.findIndex(r=>r.id===recordsAnchor);if(at>=0)offset=at;}
+ const visible=history.slice(offset,offset+recordsPageSize);recordsAnchor=visible[0]?.id||null;
+ $('records-page-info').textContent=`共 ${history.length} 条 · 第 ${recordsPage} / ${pages} 页 · 每页 ${recordsPageSize} 条`;
+ $('records-prev').disabled=recordsPage<=1;$('records-next').disabled=offset+recordsPageSize>=history.length;
+ $('records-jump').max=pages;$('records-pagination').hidden=history.length===0;
+ for(const r of [...filtered.filter(x=>x.active),...visible]){ 
+  const item=document.createElement('li');const line=document.createElement('div');line.className='record-line';
+  if(!r.active){const check=document.createElement('input');check.type='checkbox';check.checked=selectedRecords.has(r.id);check.setAttribute('aria-label','选择 '+r.title);check.onchange=()=>check.checked?selectedRecords.add(r.id):selectedRecords.delete(r.id);line.append(check);}
+  const body=document.createElement('div');body.className='record-body';const title=document.createElement('strong');title.textContent=(r.kind==='install'?'安装 · ':'续签 · ')+r.title+(r.kind==='install'?' · '+installStates[r.state]:'');body.append(title);
+  const note=document.createElement('p');note.className='muted';note.textContent=r.message;body.append(note);
+  if(r.active&&r.kind==='install'){const cancel=document.createElement('button');cancel.textContent='取消任务';cancel.onclick=async()=>{await api('/api/manager/cancel',{id:r.job.id});await refresh();};body.append(cancel);}
+  else if(r.state==='failed'){const detail=document.createElement('details');const summary=document.createElement('summary');summary.textContent='查看详情';detail.append(summary);const info=document.createElement('p');info.className='muted';const j=r.job;info.textContent=j?[j.metadata?.bundle_id,j.metadata?.version,j.metadata?.build,new Date(j.created*1000).toLocaleString(),j.sha256?'SHA-256 '+j.sha256:'',j.release_info||''].filter(Boolean).join(' · '):(r.when||stamp(r.time)).replace('interfaccia web','网页操作');detail.append(info);if(r.diagnostic||j?.error_code){const log=document.createElement('pre');log.className='log';log.textContent=r.diagnostic||('阶段：'+(j.failure_stage||'未知')+'\n错误码：'+j.error_code);detail.append(log);}body.append(detail);}
+  if(!r.active){const completed=document.createElement('p');completed.className='muted';completed.textContent=stamp(r.job?.updated||r.time);body.append(completed);}
+  line.append(body);item.append(line);(r.active?activeList:list).append(item);
+ }
+ $('records-empty').hidden=list.children.length>0;
+ $('active-records-empty').hidden=activeList.children.length>0;
+ $('records-count').textContent='（'+rows.filter(r=>!r.active).length+'）';
+}
+$('records-filter').onchange=()=>{recordsPage=1;recordsAnchor=null;drawRecords(recordsState);};
+function recordsNavigate(page){recordsPage=page;recordsAnchor=null;drawRecords(recordsState);}
+$('records-prev').onclick=()=>recordsNavigate(recordsPage-1);
+$('records-next').onclick=()=>recordsNavigate(recordsPage+1);
+$('records-go').onclick=()=>recordsNavigate(Number($('records-jump').value)||1);
+$('records-jump').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('records-go').click();}};
+$('records-select-all').onclick=()=>{for(const j of recordsState?.jobs||[])if(terminalStates.has(j.state)&&$('records-filter').value!=='renew')selectedRecords.add('install:'+j.id);for(const r of recordsState?.renewal_records||[])if($('records-filter').value!=='install')selectedRecords.add(r.id);for(const r of recordsState?.activities||[])if($('records-filter').value!=='install')selectedRecords.add(r.id);drawRecords(recordsState);};
+async function clearRecords(all){if(!all&&!selectedRecords.size)return;if(!confirm(all?'清空所有已结束的安装和续签历史？正在进行的任务会保留。':'删除选中的历史记录？'))return;try{await api('/api/manager/records-delete',{all,ids:[...selectedRecords]});selectedRecords.clear();await refresh();}catch(e){alert(e.message);}}
+$('records-delete').onclick=()=>clearRecords(false);$('records-clear').onclick=()=>clearRecords(true);
+const installStates = {uploading:'上传中',waiting:'等待设备连接',connecting:'连接设备',signing:'签名中',installing:'安装中',verifying:'核对版本',installed:'安装成功',failed:'失败',cancelled:'已取消',expired:'等待已过期',needs_attention:'需要处理'};
+const terminalStates = new Set(['installed','failed','cancelled','expired','needs_attention']);
+let backupPage=1,backupState=null,backupBusy=false,backupActionMessage='';
+const backupSelection=new Set();
+function backupTime(value){return new Date(value*1000).toLocaleString();}
+function renderBackups(b,busy){
+ if(!b)return;backupState=b;
+ const rows=b.rows||[],pages=Math.max(1,Math.ceil(rows.length/15));backupPage=Math.max(1,Math.min(backupPage,pages));
+ $('backups-summary').textContent=b.unavailable?'备份暂时不可读取':`${rows.length} 个批次 · ${((b.total_bytes||0)/1024).toFixed(0)} KiB · ${rows.filter(r=>r.eligible).length} 个可清理`;
+ if(!backupBusy){$('backups-feedback').textContent=b.maintenance_warning?`${b.maintenance_warning.message} · ${b.maintenance_warning.code}`:b.clock_warning?'系统时间异常，备份清理已暂停；续签不受影响。':b.warning?'备份管理状态异常，已有备份保持保护。':backupActionMessage;}
+ for(const [id,key] of [['backup-count','keep_count'],['backup-days','keep_days']])if(!$ (id).dataset.dirty&&b[key]!==undefined)$(id).value=b[key];
+ $('backups-clock').hidden=!b.clock_warning;
+ $('backups-prune').disabled=busy||backupBusy||b.clock_warning||b.unavailable;
+ $('backups-delete').disabled=busy||backupBusy||b.clock_warning||!rows.some(r=>r.eligible&&backupSelection.has(r.id));
+ $('backups-settings').querySelector('button').disabled=busy||backupBusy||b.unavailable;
+ $('backup-rows').replaceChildren(...rows.slice((backupPage-1)*15,backupPage*15).map(r=>{
+  const li=document.createElement('li'),label=document.createElement('label'),check=document.createElement('input');label.className='check';check.type='checkbox';check.disabled=!r.eligible||busy||backupBusy;check.checked=backupSelection.has(r.id);check.onchange=()=>{check.checked?backupSelection.add(r.id):backupSelection.delete(r.id);renderBackups(backupState,busy);};
+  label.append(check,document.createTextNode(`${r.device_name} · ${backupTime(r.created)}`));li.append(label);
+  for(const text of [r.apps.join('、')||'应用信息待核对',`旧文件 ${r.old} · 新文件 ${r.keep} · ${(r.bytes/1024).toFixed(0)} KiB · ${r.reason}${r.expired?' · 备份签名已过期':''}${r.confirmed?' · 已确认应用正常':''}`]){const p=document.createElement('p');p.className='muted';p.textContent=text;li.append(p);}
+  if(r.valid&&(!r.failed||r.released)&&!r.confirmed){const btn=document.createElement('button');btn.type='button';btn.textContent='确认应用正常并清理更早备份';btn.disabled=busy||backupBusy||b.clock_warning;btn.onclick=()=>{if(confirm(`请确认已关闭后台并重新打开以下应用，且使用正常：\n${r.apps.join('、')}\n设备：${r.device_name}\n批次：${backupTime(r.created)}\n确认仅针对本批次；将清理更早备份，仍保护各应用最新恢复批次。`))backupAction('confirm',{id:r.id});};li.append(btn);}
+  if(r.failed&&!r.released&&r.valid){const btn=document.createElement('button');btn.type='button';btn.textContent='问题已解决，解除异常保护';btn.disabled=busy||backupBusy;btn.onclick=()=>{if(confirm('确认此批次异常已解决？解除保护后，备份可在后续清理中按规则删除。'))backupAction('release',{id:r.id});};li.append(btn);}
+  return li;
+ }));
+ $('backups-page').textContent=`第 ${backupPage} / ${pages} 页 · 每页15条`;$('backups-prev').disabled=backupPage===1;$('backups-next').disabled=backupPage===pages;
+ $('backup-events').replaceChildren(...[...(b.events||[])].reverse().map(r=>{const li=document.createElement('li');li.textContent=`${backupTime(r.time)} · ${r.message} · ${r.code}${r.removed!==undefined?' · '+r.removed+' 个批次':''}`;return li;}));
+}
+async function backupAction(action,body={}){
+ let actionError=null;
+ backupBusy=true;backupActionMessage='';renderBackups(backupState,state?.busy);$('backups-feedback').textContent='正在处理备份…';
+ try{await api('/api/manager/backups/'+action,body);if(action==='settings')for(const id of ['backup-count','backup-days'])delete $(id).dataset.dirty;backupActionMessage=action==='settings'?'备份设置已保存':'备份操作已完成';backupSelection.clear();await refresh();}
+ catch(error){actionError=error.message;backupActionMessage=actionError;}
+ finally{backupBusy=false;await refresh();if(actionError)$('backups-feedback').textContent=actionError;}
+}
+for(const id of ['backup-count','backup-days'])$(id).oninput=()=>$(id).dataset.dirty='1';
+$('backups-settings').onsubmit=e=>{e.preventDefault();backupAction('settings',{keep_count:Number($('backup-count').value),keep_days:Number($('backup-days').value)});};
+$('backups-prune').onclick=()=>{if(confirm('按保留规则删除可清理的路由器备份？最新恢复批次和异常批次仍受保护。'))backupAction('prune');};
+$('backups-delete').onclick=()=>{const ids=(backupState?.rows||[]).filter(r=>r.eligible&&backupSelection.has(r.id)).map(r=>r.id);if(ids.length&&confirm(`删除所选 ${ids.length} 个可清理备份批次？`))backupAction('prune',{ids});};
+$('backups-clock').onclick=()=>{if(confirm('请先核对路由器显示的日期时间确实正确。确认后将重新允许备份清理。'))backupAction('clock-confirm');};
+$('backups-prev').onclick=()=>{backupPage--;renderBackups(backupState,state?.busy);};$('backups-next').onclick=()=>{backupPage++;renderBackups(backupState,state?.busy);};
+function renderManager(m) {
+ drawRecords(m);
+  if (!m) return;
+  renderBackups(m.profile_backups,m.busy);
+  const targetBox=$('install-targets');
+  const previous=new Set([...targetBox.querySelectorAll('input:checked')].map(x=>x.value));
+  const initialized=targetBox.dataset.initialized==='1';
+  targetBox.replaceChildren(...(m.devices || []).map(device=>{
+    const label=document.createElement('label');label.className='check';
+    const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.value=device.id;
+    checkbox.checked=initialized ? previous.has(device.id) : device.id===m.config.default_device_id;
+    const name=device.name && device.name!==device.model ? `${device.name} · ${device.model}` : device.model;
+    label.append(checkbox,document.createTextNode(`${name} · ${device.id.slice(-6)} · ${device.online ? '最近在线' : '离线，等待上线'}`));
+    return label;
+  }));
+  if((m.devices || []).length)targetBox.dataset.initialized='1';
+  else targetBox.textContent='尚未识别已配对设备，请在设备连接状态中重新检查。';
+  const aliases=$('device-aliases');
+  if(!aliases.contains(document.activeElement) && !aliases.querySelector('[data-dirty]')){
+    aliases.replaceChildren(...(m.devices||[]).map(device=>{
+      const label=document.createElement('label');label.textContent=`${device.model} · ${device.id.slice(-6)}`;
+      const input=document.createElement('input');input.type='text';input.maxLength=80;input.value=device.alias||'';
+      input.placeholder='例如：我的 iPad';input.dataset.deviceId=device.id;input.oninput=()=>input.dataset.dirty='1';
+      label.append(input);return label;
+    }));
+  }
+  $('manager-space').textContent = `可用空间 ${(m.free_bytes/1048576).toFixed(0)} MB · 单个文件上限 ${m.config.max_ipa_mb} MB · 默认设备 ${m.device.name || m.config.default_device_name} · 使用已保存的签名账户`;
+  for (const [id,key] of [['device-name','default_device_name'],['ipa-limit','max_ipa_mb'],['queue-ttl','queue_ttl_hours']]) {
+    const field=$(id); if(document.activeElement!==field && !field.dataset.dirty) field.value=m.config[key];
+  }
+  $('manager-notices').replaceChildren(...m.notices.map(n=>{
+    const box=document.createElement('div');box.className='banner bad';box.append(document.createTextNode(n.message+' '));
+    const btn=document.createElement('button');btn.textContent='已知晓';btn.onclick=async()=>{await api('/api/manager/ack',{id:n.id});await refresh();};box.append(btn);return box;
+  }));
+  $('install-jobs').replaceChildren(...m.jobs.slice().reverse().map(j=>{
+    const item=document.createElement('li'), title=document.createElement('strong'), detail=document.createElement('p');
+    title.textContent=(j.metadata?.name || j.filename)+' · '+(installStates[j.state] || j.state);
+    detail.className='muted';detail.textContent=j.message+(j.state==='installing' && j.progress!=null ? ' '+j.progress+'%' : '');item.append(title,detail);
+    if(j.metadata){const meta=document.createElement('details'),label=document.createElement('summary'),text=document.createElement('p');label.textContent='文件与安装信息';text.className='muted';
+      text.textContent=`${j.metadata.bundle_id} · ${j.metadata.version} (${j.metadata.build}) · ${(j.size/1048576).toFixed(1)} MB · ${new Date(j.created*1000).toLocaleString()} · SHA256 ${j.sha256 || '待计算'} · 原始开发者 ${j.metadata.developer || '未提供'} · 签名团队 ${j.signing_team || '待确认'}`;
+      if(j.previous_app)text.textContent+=` · 原版本 ${j.previous_app.version} (${j.previous_app.build})`;
+      if(j.release_info)text.textContent+=' / '+j.release_info;meta.append(label,text);item.append(meta);
+    }
+    if(!terminalStates.has(j.state)){const btn=document.createElement('button');btn.textContent='取消任务';btn.onclick=async()=>{await api('/api/manager/cancel',{id:j.id});await refresh();};item.append(btn);}
+    return item;
+  }));
+}
+async function uploadIPA(file){
+  if(!file || uploadId)return;
+  uploadCancelled=false;$('ipa-file').disabled=true;
+  try{
+    const device_ids=[...$('install-targets').querySelectorAll('input:checked')].map(x=>x.value);
+    if(!device_ids.length)throw new Error('请先选择安装目标设备');
+    const p=await api('/api/manager/preflight',{filename:file.name,size:file.size,release_info:$('release-info').value,device_ids});uploadId=p.automation.job.id;
+    $('upload-cancel').hidden=false;
+    for(let offset=0;offset<file.size;offset+=p.automation.chunk_bytes){
+      if(uploadCancelled)throw new Error('上传已取消');
+      const bytes=new Uint8Array(await file.slice(offset,offset+p.automation.chunk_bytes).arrayBuffer());
+      let raw='';for(const b of bytes)raw+=String.fromCharCode(b);
+      await api('/api/manager/chunk',{id:uploadId,offset,data:btoa(raw)});
+      $('upload-feedback').textContent=`上传 ${Math.min(100,Math.round((offset+bytes.length)/file.size*100))}%`;
+    }
+    if(uploadCancelled)throw new Error('上传已取消');
+    await api('/api/manager/finish',{id:uploadId});$('upload-feedback').textContent='已提交安装队列，设备已连接后执行。';
+  }catch(e){
+    $('upload-feedback').textContent=e.message;
+    if(uploadId){try{await api('/api/manager/cancel',{id:uploadId});}catch(_) {}}
+  }finally{uploadId=null;$('upload-cancel').hidden=true;$('ipa-file').disabled=false;$('ipa-file').value='';await refresh();}
+}
+$('ipa-file').onchange=e=>uploadIPA(e.target.files[0]);
+$('upload-cancel').onclick=()=>{uploadCancelled=true;$('upload-feedback').textContent='正在取消并清理上传';};
+const drop=$('ipa-drop');drop.ondragover=e=>{e.preventDefault();drop.style.borderColor='var(--accent)';};drop.ondragleave=()=>drop.style.borderColor='var(--line)';drop.ondrop=e=>{e.preventDefault();drop.style.borderColor='var(--line)';uploadIPA(e.dataTransfer.files[0]);};
+for(const id of ['device-name','ipa-limit','queue-ttl'])$(id).oninput=()=>$(id).dataset.dirty='1';
+$('manager-settings').onsubmit=async e=>{e.preventDefault();try{const device_names=Object.fromEntries([...$('device-aliases').querySelectorAll('input')].map(x=>[x.dataset.deviceId,x.value]));await api('/api/manager/settings',{device_names,max_ipa_mb:Number($('ipa-limit').value),queue_ttl_hours:Number($('queue-ttl').value)});for(const input of $('device-aliases').querySelectorAll('input'))delete input.dataset.dirty;for(const id of ['ipa-limit','queue-ttl'])delete $(id).dataset.dirty;await refresh();}catch(err){$('upload-feedback').textContent=err.message;}};
+
+function renderNetwork(n){
+ if(!n)return;
+ $('network-message').textContent=(n.mode==='auto'?'自动模式':'手动模式')+' / '+n.message;
+ const labels={verified:'已验证 iOS',unreachable:'端口不可达',offline:'离线',unverified:'未通过配对',other_device:'其他设备',unchecked:'待识别'};
+ const select=$('network-device'),old=select.value;
+ select.replaceChildren(...n.rows.map(r=>{const o=document.createElement('option');o.value=r.address;o.textContent=`${r.interface} (WG ${r.wg_port ?? '-'}) / ${r.address} / ${r.device?.name || labels[r.state] || r.state}`;return o;}));
+ if(n.rows.some(r=>r.address===old))select.value=old;else if(n.selected)select.value=n.selected;
+ $('network-select').disabled=n.scanning || !n.rows.length;
+ $('network-scan').disabled=n.scanning;
+}
+async function networkAction(path,body){try{await api(path,body);await refresh();}catch(e){$('network-message').textContent=e.message;}}
+$('network-auto').onclick=()=>networkAction('/api/network/select',{mode:'auto'});
+$('network-scan').onclick=()=>networkAction('/api/network/scan',{});
+$('network-select').onclick=()=>networkAction('/api/network/select',{mode:'manual',address:$('network-device').value});
+
+</script>
+</body>
+</html>

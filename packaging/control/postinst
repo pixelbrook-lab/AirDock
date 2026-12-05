@@ -1,0 +1,40 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+
+# 1. 停止旧版 altkeeper（保留全部原始数据在原位，绝不移动 /opt/altkeeper/data/native-adi/machine.qcow2）
+if [ -x /etc/init.d/altkeeper ]; then
+    /etc/init.d/altkeeper stop >/dev/null 2>&1 || true
+    /etc/init.d/altkeeper disable >/dev/null 2>&1 || true
+fi
+
+# 2. 若首次迁移且已有 /etc/altkeeper/credentials.json，以 0600 权限平滑复制到 /etc/airdock/
+mkdir -p /etc/airdock
+chmod 700 /etc/airdock
+if [ ! -s /etc/airdock/credentials.json ] && [ -s /etc/altkeeper/credentials.json ]; then
+    cp -p /etc/altkeeper/credentials.json /etc/airdock/credentials.json
+    chmod 600 /etc/airdock/credentials.json
+fi
+
+# 3. 从旧版 UCI 继承 bind / phone / enabled，并绑定已有 /opt/altkeeper/data 避免破坏 backing file
+if [ -f /etc/config/altkeeper ] && [ ! -f /etc/airdock/.migrated ]; then
+    old_bind="$(uci -q get altkeeper.main.bind)"
+    old_phone="$(uci -q get altkeeper.main.phone)"
+    old_enabled="$(uci -q get altkeeper.main.enabled)"
+    [ -n "$old_bind" ] && uci -q set airdock.main.bind="$old_bind"
+    [ -n "$old_phone" ] && uci -q set airdock.main.phone="$old_phone"
+    [ -n "$old_enabled" ] && uci -q set airdock.main.enabled="$old_enabled"
+    if [ -d /opt/altkeeper/data ]; then
+        uci -q set airdock.main.data_dir='/opt/altkeeper/data'
+    fi
+    uci -q commit airdock
+    touch /etc/airdock/.migrated
+fi
+
+# 4. 刷新 LuCI 缓存并启用单实例 AirDock
+/etc/init.d/airdock enable
+rm -f /tmp/luci-indexcache /tmp/luci-indexcache.*.json
+rm -rf /tmp/luci-modulecache/*
+if [ "$(uci -q get airdock.main.enabled)" = 1 ]; then
+    /etc/init.d/airdock restart
+fi
+exit 0

@@ -93,7 +93,7 @@ async fn rollback(store:&mut impl Store, attempted:&[Vec<u8>]) -> Result<(),Stri
     Ok(())
 }
 pub async fn cleanup(store:&mut impl Store, before:&[Vec<u8>], keep:&[Vec<u8>], team:&str,
-                     installed:&HashSet<String>, expected_udid:&str, root:&Path, say:&mut dyn FnMut(&str)) -> Result<usize,String> {
+                     installed:&HashSet<String>, expected_udid:&str, root:&Path, say:&mut (dyn FnMut(&str) + Send)) -> Result<usize,String> {
     let candidates=plan(before,keep,team,installed)?;
     if candidates.is_empty() {say("No superseded profiles to clean.");return Ok(0);}
     if store.udid()!=expected_udid || expected_udid.is_empty() {return Err("cleanup_device_mismatch".into());}

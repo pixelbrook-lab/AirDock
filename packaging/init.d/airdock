@@ -1,0 +1,39 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=95
+STOP=10
+
+start_service() {
+    local enabled bind port data_dir adi_runtime
+    config_load airdock
+    config_get_bool enabled main enabled 0
+    [ "$enabled" = 1 ] || return 0
+    if [ ! -s /etc/airdock/credentials.json ] && [ ! -s /etc/altkeeper/credentials.json ]; then
+        logger -t airdock "Missing credentials.json"
+        return 1
+    fi
+
+    config_get bind main bind "127.0.0.1"
+    config_get port main port "8787"
+    config_get data_dir main data_dir ""
+    config_get adi_runtime main adi_runtime "/opt/akadi-vm"
+
+    procd_open_instance daemon
+    procd_set_param command /usr/bin/airdock daemon
+    procd_set_param respawn 3600 5 5
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    procd_set_param term_timeout 35
+    if [ -f "${adi_runtime}/runtime-manifest.json" ]; then
+        procd_set_param env AIRDOCK_ANISETTE_URL=http://127.0.0.1:8791 AIRDOCK_ANISETTE_MODE=local AIRDOCK_ADI_RUNTIME="${adi_runtime}"
+    fi
+    if [ -n "$data_dir" ]; then
+        procd_append_param env AIRDOCK_DATA="${data_dir}"
+    fi
+    procd_set_param file /etc/config/airdock /etc/airdock/credentials.json
+    procd_close_instance
+}
+
+service_triggers() {
+    procd_add_reload_trigger airdock
+}

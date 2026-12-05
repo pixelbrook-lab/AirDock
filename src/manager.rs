@@ -19,11 +19,6 @@ fn event(v: Value) {
 fn renewal_progress_event(line: &str) -> Value {
     json!({"event":"renewal_progress","line":line.chars().take(2000).collect::<String>()})
 }
-
-fn renewal_progress(lines: &mut Vec<String>, line: &str) {
-    lines.push(line.to_string());
-    event(renewal_progress_event(line));
-}
 pub fn report_result(result: Result<(),String>) -> Result<(),String> {
     if let Err(ref error)=result {
         let codes=["device_connection_failed","account_verification_needed", "device_registration_failed",
@@ -64,27 +59,75 @@ fn prop(link: &phone::PhoneLink, key: &str) -> String {
 fn registration_name(name: &str, model: &str) -> String {
     [name,model,"iOS Device"].into_iter().find(|s| !s.trim().is_empty()).unwrap().trim().to_string()
 }
-async fn link(addr: Option<SocketAddr>) -> Result<phone::PhoneLink,String> {
-    let (_, l) = phone::connect_auto(addr, PAIRING_FILE, &mut |_: &str|{}).await.map_err(|_|"device_connection_failed".to_string())?;
+async fn link_with(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+) -> Result<phone::PhoneLink, String> {
+    let (_, l) = phone::connect_auto_with(addr, PAIRING_FILE, opts, |_: &str| {})
+        .await
+        .map_err(|_| "device_connection_failed".to_string())?;
     Ok(l)
 }
-pub async fn probe_device(addr: SocketAddr) -> Result<(),String> {
-    let _operation=crate::device_lock::acquire()?;
-    let l=phone::connect(addr,PAIRING_FILE).await.map_err(|_|"device_connection_failed".to_string())?;
-    emit_device(&l,Some(addr)); Ok(())
+
+fn device_json(l: &phone::PhoneLink, address: Option<SocketAddr>) -> Value {
+    let mut name = prop(l, "DeviceName");
+    if name.is_empty() {
+        name = prop(l, "ProductType");
+    }
+    let mut os = prop(l, "ProductVersion");
+    if os.is_empty() {
+        os = prop(l, "OSVersion");
+    }
+    json!({
+        "event": "device",
+        "name": name,
+        "udid": prop(l, "UniqueDeviceID"),
+        "os": os,
+        "model": prop(l, "ProductType"),
+        "address": address.map(|a| a.to_string()),
+    })
 }
-pub async fn device_info(addr: Option<SocketAddr>) -> Result<(),String> {
-    let (actual,l)=phone::connect_auto(addr,PAIRING_FILE,&mut |_: &str|{}).await.map_err(|_|"device_connection_failed".to_string())?;
-    emit_device(&l,Some(actual)); Ok(())
+
+pub async fn probe_device_inproc(
+    addr: SocketAddr,
+    opts: &phone::ConnectOptions,
+) -> Result<Value, String> {
+    let _operation = crate::device_lock::acquire()?;
+    let l = phone::connect_with(addr, PAIRING_FILE, opts)
+        .await
+        .map_err(|_| "device_connection_failed".to_string())?;
+    Ok(device_json(&l, Some(addr)))
 }
-fn emit_device(l: &phone::PhoneLink, address: Option<SocketAddr>) {
-    let mut name=prop(&l,"DeviceName");
-    if name.is_empty(){name=prop(&l,"ProductType");}
-    let mut os=prop(&l,"ProductVersion");
-    if os.is_empty(){os=prop(&l,"OSVersion");}
-    event(json!({"event":"device","name":name,"udid":prop(&l,"UniqueDeviceID"),
-        "os":os,"model":prop(&l,"ProductType"),"address":address.map(|a|a.to_string())}));
+
+pub async fn device_info_inproc(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+) -> Result<Value, String> {
+    let (actual, l) = phone::connect_auto_with(addr, PAIRING_FILE, opts, |_: &str| {})
+        .await
+        .map_err(|_| "device_connection_failed".to_string())?;
+    Ok(device_json(&l, Some(actual)))
 }
+
+pub async fn verify_inproc(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+    id: &str,
+) -> Result<Option<Value>, String> {
+    let mut l = link_with(addr, opts).await?;
+    app_info(&mut l, id).await
+}
+
+pub async fn probe_device(addr: SocketAddr) -> Result<(), String> {
+    event(probe_device_inproc(addr, &phone::ConnectOptions::from_env()).await?);
+    Ok(())
+}
+
+pub async fn device_info(addr: Option<SocketAddr>) -> Result<(), String> {
+    event(device_info_inproc(addr, &phone::ConnectOptions::from_env()).await?);
+    Ok(())
+}
+
 async fn app_info(l: &mut phone::PhoneLink, id: &str) -> Result<Option<Value>,String> {
     let mut p = InstallationProxyClient::connect_rsd(&mut l.adapter,&mut l.hs).await.map_err(phone::dbg)?;
     let options: plist::Value = plist::from_bytes(
@@ -103,9 +146,10 @@ async fn app_info(l: &mut phone::PhoneLink, id: &str) -> Result<Option<Value>,St
     }
     Ok(None)
 }
-pub async fn verify(addr: Option<SocketAddr>, id: String) -> Result<(),String> {
-    let mut l=link(addr).await?;
-    event(json!({"event":"verification","app":app_info(&mut l,&id).await?}));
+
+pub async fn verify(addr: Option<SocketAddr>, id: String) -> Result<(), String> {
+    let app = verify_inproc(addr, &phone::ConnectOptions::from_env(), &id).await?;
+    event(json!({"event": "verification", "app": app}));
     Ok(())
 }
 fn profile_entitlements(data: &[u8]) -> Result<String,String> {
@@ -116,115 +160,190 @@ fn profile_entitlements(data: &[u8]) -> Result<String,String> {
     let mut out=Vec::new(); e.to_writer_xml(&mut out).map_err(phone::dbg)?;
     String::from_utf8(out).map_err(phone::dbg)
 }
-pub async fn install_bundle(addr: Option<SocketAddr>, path: String) -> Result<(),String> {
+pub async fn install_bundle(addr: Option<SocketAddr>, path: String) -> Result<(), String> {
+    let opts = phone::ConnectOptions::from_env();
+    let expected_team = crate::env::var("EXPECTED_TEAM");
+    let res = install_bundle_inproc(addr, &opts, expected_team.as_deref(), &path, |v| event(v)).await?;
+    event(res);
+    Ok(())
+}
+
+/// 进程内线程安全安装（供 AirDock 单二进制队列直调，返回 `{"event":"installed","app":...,"team":...}`）。
+pub async fn install_bundle_inproc(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+    expected_team: Option<&str>,
+    path: &str,
+    on_event: impl Fn(Value) + Send + Sync,
+) -> Result<Value, String> {
     let _device_operation = crate::device_lock::acquire()?;
-    let bundle=Path::new(&path).canonicalize().map_err(phone::dbg)?;
-    // Python has safely extracted and checked this directory before launching us.
-    if !bundle.is_dir() {return Err("invalid bundle directory".into());}
-    event(json!({"event":"stage","stage":"connecting"}));
-    let mut l=link(addr).await?;
-    let udid=prop(&l,"UniqueDeviceID");
-    if udid.is_empty() {return Err("device did not provide its identifier".into());}
-    if let Ok(expected)=std::env::var("ALTKEEPER_EXPECTED_UDID") {
-        if expected!=udid {return Err("device_connection_failed".into());}
+    let bundle = Path::new(path).canonicalize().map_err(phone::dbg)?;
+    if !bundle.is_dir() {
+        return Err("invalid bundle directory".into());
     }
-    let account=apple::load_account(Path::new("."))?;
-    let mut session=apple::open_session(Path::new("."),&account.apple_id,&account.password).await.map_err(|_|"account_verification_needed".to_string())?;
-    let team=apple::pick_team(&mut session,account.team_id.as_deref(),false).await?;
-    if let Ok(expected)=std::env::var("ALTKEEPER_EXPECTED_TEAM") {
-        if expected!=team.team_id {return Err("account_verification_needed".into());}
+    on_event(json!({"event": "stage", "stage": "connecting"}));
+    let mut l = link_with(addr, opts).await?;
+    let udid = prop(&l, "UniqueDeviceID");
+    if udid.is_empty() {
+        return Err("device did not provide its identifier".into());
     }
-    let name=registration_name(&prop(&l,"DeviceName"),&prop(&l,"ProductType"));
-    session.ensure_device_registered(&team,&name,&udid,None)
-        .await.map_err(|error| {
-            use std::os::unix::fs::OpenOptionsExt;
+    if let Some(expected) = opts.expected_udid.as_deref() {
+        if expected != udid {
+            return Err("device_connection_failed".into());
+        }
+    }
+    let account = apple::load_account(Path::new("."))?;
+    let mut session = apple::open_session(Path::new("."), &account.apple_id, &account.password)
+        .await
+        .map_err(|_| "account_verification_needed".to_string())?;
+    let team = apple::pick_team(&mut session, account.team_id.as_deref(), false).await?;
+    if let Some(expected) = expected_team {
+        if expected != team.team_id {
+            return Err("account_verification_needed".into());
+        }
+    }
+    let name = registration_name(&prop(&l, "DeviceName"), &prop(&l, "ProductType"));
+    session
+        .ensure_device_registered(&team, &name, &udid, None)
+        .await
+        .map_err(|error| {
             use std::io::Write;
-            if let Ok(mut file)=std::fs::OpenOptions::new().create(true).truncate(true)
-                .write(true).mode(0o600).open("device-registration-error.private.log") {
-                let _=write!(file,"{error:?}");
+            use std::os::unix::fs::OpenOptionsExt;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .truncate(true)
+                .write(true)
+                .mode(0o600)
+                .open("device-registration-error.private.log")
+            {
+                let _ = write!(file, "{error:?}");
             }
             "device_registration_failed".to_string()
         })?;
-    let devices=session.list_devices(&team,None).await.map_err(phone::dbg)?;
-    let matched=devices.iter().find(|d|d.device_number==udid);
-    let diag=json!({"device_count":devices.len(),"matched":matched.is_some(),"status":matched.and_then(|d|d.status.clone())});
-    std::fs::write("device-registration.private.json",diag.to_string()).map_err(phone::dbg)?;
-    let storage=Path::new("signing").join(&team.team_id);
+    let devices = session.list_devices(&team, None).await.map_err(phone::dbg)?;
+    let matched = devices.iter().find(|d| d.device_number == udid);
+    let diag = json!({"device_count": devices.len(), "matched": matched.is_some(), "status": matched.and_then(|d| d.status.clone())});
+    let _ = std::fs::write("device-registration.private.json", diag.to_string());
+    let storage = Path::new("signing").join(&team.team_id);
     std::fs::create_dir_all(&storage).map_err(phone::dbg)?;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&storage,std::fs::Permissions::from_mode(0o700)).map_err(phone::dbg)?;
-    let cert=CertificateIdentity::retrieve("iOS Application Manager",&account.apple_id,&mut session,
-        &team,&FsStorage::new(storage),&MaxCertsBehavior::Error).await
-        .map_err(|_|"certificate_unavailable_no_revocation".to_string())?;
-    let mut app=Application::new(bundle.clone()).map_err(|_|"invalid_bundle".to_string())?;
-    let mut id=app.main_bundle_id().map_err(phone::dbg)?;
-    let candidate=scoped_bundle_id(&id,&team.team_id);
-    let original_installed=app_info(&mut l,&id).await?.is_some();
-    if !original_installed && app_info(&mut l,&candidate).await?.is_some() {
-        app.update_bundle_id(&id,&candidate).map_err(phone::dbg)?;
-        id=candidate.clone();
+    std::fs::set_permissions(&storage, std::fs::Permissions::from_mode(0o700)).map_err(phone::dbg)?;
+    let cert = CertificateIdentity::retrieve(
+        "iOS Application Manager",
+        &account.apple_id,
+        &mut session,
+        &team,
+        &FsStorage::new(storage),
+        &MaxCertsBehavior::Error,
+    )
+    .await
+    .map_err(|_| "certificate_unavailable_no_revocation".to_string())?;
+    let mut app = Application::new(bundle.clone()).map_err(|_| "invalid_bundle".to_string())?;
+    let mut id = app.main_bundle_id().map_err(phone::dbg)?;
+    let candidate = scoped_bundle_id(&id, &team.team_id);
+    let original_installed = app_info(&mut l, &id).await?.is_some();
+    if !original_installed && app_info(&mut l, &candidate).await?.is_some() {
+        app.update_bundle_id(&id, &candidate).map_err(phone::dbg)?;
+        id = candidate.clone();
         app.bundle.write_info().map_err(phone::dbg)?;
-        for extension in app.bundle.app_extensions() { extension.write_info().map_err(phone::dbg)?; }
+        for extension in app.bundle.app_extensions() {
+            extension.write_info().map_err(phone::dbg)?;
+        }
     }
-    event(json!({"event":"stage","stage":"signing","team":team.team_id,"bundle_id":id}));
+    on_event(json!({"event": "stage", "stage": "signing", "team": team.team_id, "bundle_id": id}));
     // Preserve bundle identifiers so updates do not silently create another app.
-    let ids=match app.register_app_ids(&mut session,&team).await {
-        Ok(ids)=>ids,
-        Err(error)=>{
-            let code=error.iter_reports().find_map(|node| {
+    let ids = match app.register_app_ids(&mut session, &team).await {
+        Ok(ids) => ids,
+        Err(error) => {
+            let code = error.iter_reports().find_map(|node| {
                 match node.downcast_current_context::<isideload::SideloadError>() {
-                    Some(isideload::SideloadError::DeveloperError(code,_))=>Some(*code),
-                    _=>None,
+                    Some(isideload::SideloadError::DeveloperError(code, _)) => Some(*code),
+                    _ => None,
                 }
             });
             private_registration_error(&format!("{error:?}"));
-            // Retry only a confirmed identifier collision for a new installation.
-            // Stable team suffixes reuse registrations on subsequent updates.
-            if code==Some(9401) && !original_installed && id!=candidate {
-                app.update_bundle_id(&id,&candidate).map_err(|_|"invalid_bundle".to_string())?;
-                id=candidate;
+            if code == Some(9401) && !original_installed && id != candidate {
+                app.update_bundle_id(&id, &candidate)
+                    .map_err(|_| "invalid_bundle".to_string())?;
+                id = candidate;
                 app.bundle.write_info().map_err(phone::dbg)?;
-                for extension in app.bundle.app_extensions(){extension.write_info().map_err(phone::dbg)?;}
-                event(json!({"event":"stage","stage":"signing","bundle_id":id}));
-                app.register_app_ids(&mut session,&team).await.map_err(|error| {
-                    let code=error.iter_reports().find_map(|node|match node.downcast_current_context::<isideload::SideloadError>() {
-                        Some(isideload::SideloadError::DeveloperError(code,_))=>Some(*code), _=>None,
-                    });
-                    let text=format!("{error:?}"); private_registration_error(&text);
-                    app_id_error_code(code,text.contains("Not enough available app IDs")).to_string()
-                })?
+                for extension in app.bundle.app_extensions() {
+                    extension.write_info().map_err(phone::dbg)?;
+                }
+                on_event(json!({"event": "stage", "stage": "signing", "bundle_id": id}));
+                app.register_app_ids(&mut session, &team)
+                    .await
+                    .map_err(|error| {
+                        let code = error.iter_reports().find_map(|node| {
+                            match node.downcast_current_context::<isideload::SideloadError>() {
+                                Some(isideload::SideloadError::DeveloperError(code, _)) => Some(*code),
+                                _ => None,
+                            }
+                        });
+                        let text = format!("{error:?}");
+                        private_registration_error(&text);
+                        app_id_error_code(code, text.contains("Not enough available app IDs"))
+                            .to_string()
+                    })?
             } else {
-                return Err(app_id_error_code(code,format!("{error:?}").contains("Not enough available app IDs")).to_string());
+                return Err(app_id_error_code(
+                    code,
+                    format!("{error:?}").contains("Not enough available app IDs"),
+                )
+                .to_string());
             }
         }
     };
-    let bundles=app.bundle.collect_bundles_sorted();
+    let bundles = app.bundle.collect_bundles_sorted();
     for b in &bundles {
-        let mut settings=sign::signing_settings(&cert).map_err(phone::dbg)?;
-        if let Some(bid)=b.bundle_identifier() {
-            if let Some(appid)=ids.iter().find(|a|a.identifier==bid) {
+        let mut settings = sign::signing_settings(&cert).map_err(phone::dbg)?;
+        if let Some(bid) = b.bundle_identifier() {
+            if let Some(appid) = ids.iter().find(|a| a.identifier == bid) {
                 use isideload::dev::app_ids::AppIdsApi;
-                let profile=session.download_team_provisioning_profile(&team,appid,None).await
-                    .map_err(|e|{ let path=Path::new("install-profile-error.private.log"); use std::os::unix::fs::OpenOptionsExt; if let Ok(mut f)=std::fs::OpenOptions::new().create(true).write(true).truncate(true).mode(0o600).open(path){use std::io::Write; let _=writeln!(f,"{e:?}");} "profile_download_failed".to_string() })?;
+                let profile = session
+                    .download_team_provisioning_profile(&team, appid, None)
+                    .await
+                    .map_err(|e| {
+                        let path = Path::new("install-profile-error.private.log");
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .write(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(path)
+                        {
+                            let _ = writeln!(f, "{e:?}");
+                        }
+                        "profile_download_failed".to_string()
+                    })?;
                 let profile_bytes: &[u8] = profile.encoded_profile.as_ref();
-                std::fs::write(b.bundle_dir.join("embedded.mobileprovision"),profile_bytes).map_err(phone::dbg)?;
-                settings.set_entitlements_xml(SettingsScope::Main,profile_entitlements(profile.encoded_profile.as_ref())?)
+                std::fs::write(b.bundle_dir.join("embedded.mobileprovision"), profile_bytes)
+                    .map_err(phone::dbg)?;
+                settings
+                    .set_entitlements_xml(
+                        SettingsScope::Main,
+                        profile_entitlements(profile.encoded_profile.as_ref())?,
+                    )
                     .map_err(phone::dbg)?;
             }
         }
-        UnifiedSigner::new(settings).sign_path_in_place(&b.bundle_dir)
-            .map_err(|_|"code_signing_failed".to_string())?;
+        UnifiedSigner::new(settings)
+            .sign_path_in_place(&b.bundle_dir)
+            .map_err(|_| "code_signing_failed".to_string())?;
     }
-    // Nested frameworks and dylibs are signed deepest-first; app extensions
-    // receive their own provisioning profile and entitlements.
-    event(json!({"event":"stage","stage":"installing"}));
-    isideload::sideload::install::install_app_rsd(&mut l.adapter,&mut l.hs,&bundle,|pct|{
-        event(json!({"event":"progress","percent":pct}));
-    }).await.map_err(|_|"device_installation_failed".to_string())?;
-    event(json!({"event":"stage","stage":"verifying"}));
-    let installed=app_info(&mut l,&id).await?.ok_or("installed_app_not_found")?;
-    event(json!({"event":"installed","app":installed,"team":team.team_id}));
-    Ok(())
+    on_event(json!({"event": "stage", "stage": "installing"}));
+    isideload::sideload::install::install_app_rsd(&mut l.adapter, &mut l.hs, &bundle, |pct| {
+        on_event(json!({"event": "progress", "percent": pct}));
+    })
+    .await
+    .map_err(|_| "device_installation_failed".to_string())?;
+    on_event(json!({"event": "stage", "stage": "verifying"}));
+    let installed = app_info(&mut l, &id)
+        .await?
+        .ok_or("installed_app_not_found")?;
+    Ok(json!({"event": "installed", "app": installed, "team": team.team_id}))
 }
 
 #[cfg(test)]
@@ -255,38 +374,116 @@ mod tests {
 
 
 /// Paired device inspection never contacts Apple or starts anisette.
-async fn inspection(addr: Option<SocketAddr>) -> Result<Value,String> {
-    let _operation=crate::device_lock::acquire()?;
-    let mut l=link(addr).await?;
-    let account=apple::read_account(Path::new("."));
-    let team=account.as_ref().and_then(|a|a.team_id.as_deref());
-    let mut profiles=crate::phone_profiles(&mut l).await?;
-    let installed=phone::installed_bundle_ids(&mut l).await?;
-    crate::profile::retain_installed_main(&mut profiles,&installed);
-    let epoch=|d: Option<plist::Date>| d.and_then(|v|std::time::SystemTime::from(v).duration_since(std::time::UNIX_EPOCH).ok()).map(|v|v.as_secs());
-    let apps:Vec<Value>=crate::profile::latest_by_bundle(profiles.iter().filter(|p|p.team_id.as_deref()==team && team.is_some()))
-        .into_iter().map(|p|json!({"bundle":p.bundle_id,"label":p.bundle_id.as_deref().unwrap_or("").strip_suffix(&format!(".{}",team.unwrap_or(""))).unwrap_or(p.bundle_id.as_deref().unwrap_or("")),"created":epoch(p.created),"expires_at":epoch(p.expires),"expires":p.expires_text(),"days":p.days_left()})).collect();
-    Ok(json!({"event":"inspection","device":{"udid":prop(&l,"UniqueDeviceID"),"model":prop(&l,"ProductType"),"name":prop(&l,"DeviceName"),"os":prop(&l,"ProductVersion")},"apps":apps}))
+pub async fn inspect_device_inproc(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+) -> Result<Value, String> {
+    let _operation = crate::device_lock::acquire()?;
+    let mut l = link_with(addr, opts).await?;
+    let account = apple::read_account(Path::new("."));
+    let team = account.as_ref().and_then(|a| a.team_id.as_deref());
+    let mut profiles = crate::phone_profiles(&mut l).await?;
+    let installed = phone::installed_bundle_ids(&mut l).await?;
+    crate::profile::retain_installed_main(&mut profiles, &installed);
+    let epoch = |d: Option<plist::Date>| {
+        d.and_then(|v| {
+            std::time::SystemTime::from(v)
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+        })
+        .map(|v| v.as_secs())
+    };
+    let apps: Vec<Value> = crate::profile::latest_by_bundle(
+        profiles
+            .iter()
+            .filter(|p| p.team_id.as_deref() == team && team.is_some()),
+    )
+    .into_iter()
+    .map(|p| {
+        json!({
+            "bundle": p.bundle_id,
+            "label": p.bundle_id.as_deref().unwrap_or("").strip_suffix(&format!(".{}", team.unwrap_or(""))).unwrap_or(p.bundle_id.as_deref().unwrap_or("")),
+            "created": epoch(p.created),
+            "expires_at": epoch(p.expires),
+            "expires": p.expires_text(),
+            "days": p.days_left(),
+        })
+    })
+    .collect();
+    Ok(json!({
+        "event": "inspection",
+        "device": {
+            "udid": prop(&l, "UniqueDeviceID"),
+            "model": prop(&l, "ProductType"),
+            "name": prop(&l, "DeviceName"),
+            "os": prop(&l, "ProductVersion"),
+        },
+        "apps": apps,
+    }))
 }
-pub async fn inspect_device(addr: Option<SocketAddr>) -> Result<(),String> {
-    event(inspection(addr).await?); Ok(())
+
+pub async fn inspect_device(addr: Option<SocketAddr>) -> Result<(), String> {
+    event(inspect_device_inproc(addr, &phone::ConnectOptions::from_env()).await?);
+    Ok(())
 }
-pub async fn renew_device(addr: Option<SocketAddr>) -> Result<(),String> {
-    let mut lines=Vec::new();
-    renewal_progress(&mut lines,"Connecting to the phone...");
-    let result=renew_device_inner(addr,&mut lines).await;
-    if let Err(ref error)=result {lines.push(format!("Error: {error}"));crate::web::append_log(&lines,false);}
+
+pub async fn renew_device_inproc(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+    mut on_line: impl FnMut(&str) + Send,
+) -> Result<Value, String> {
+    let mut lines = Vec::new();
+    let mut emit_line = |s: &str| {
+        lines.push(s.to_string());
+        on_line(s);
+    };
+    emit_line("Connecting to the phone...");
+    let result = renew_device_inner(addr, opts, &mut emit_line).await;
+    if let Err(ref error) = result {
+        lines.push(format!("Error: {error}"));
+        crate::web::append_log(&lines, false);
+    }
     result
 }
-async fn renew_device_inner(addr: Option<SocketAddr>,lines: &mut Vec<String>) -> Result<(),String> {
-    let before=inspection(addr).await?;
-    if before["apps"].as_array().is_none_or(|a|a.is_empty()) {return Err("no_installed_apps".into());}
-    crate::cmd_renew(addr,false,true,3,&mut |s|renewal_progress(lines,s)).await?;
-    renewal_progress(lines,"Final check on the phone:");
-    let after=inspection(addr).await?;
-    let verified=before["apps"].as_array().unwrap().iter().all(|old|after["apps"].as_array().unwrap().iter().any(|new|old["bundle"]==new["bundle"] && new["expires_at"].as_u64().zip(old["expires_at"].as_u64()).is_some_and(|(n,o)|n>o)));
-    if !verified {return Err("renewal_verification_failed".into());}
-    event(json!({"event":"renewal","verified":true,"apps":after["apps"]}));Ok(())
+
+pub async fn renew_device(addr: Option<SocketAddr>) -> Result<(), String> {
+    let res = renew_device_inproc(addr, &phone::ConnectOptions::from_env(), |s| {
+        event(renewal_progress_event(s));
+    })
+    .await?;
+    event(res);
+    Ok(())
+}
+
+async fn renew_device_inner(
+    addr: Option<SocketAddr>,
+    opts: &phone::ConnectOptions,
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<Value, String> {
+    let before = inspect_device_inproc(addr, opts).await?;
+    if before["apps"].as_array().is_none_or(|a| a.is_empty()) {
+        return Err("no_installed_apps".into());
+    }
+    crate::cmd_renew_with(addr, opts, false, true, 3, say).await?;
+    say("Final check on the phone:");
+    let after = inspect_device_inproc(addr, opts).await?;
+    let verified = before["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|old| {
+            after["apps"].as_array().unwrap().iter().any(|new| {
+                old["bundle"] == new["bundle"]
+                    && new["expires_at"]
+                        .as_u64()
+                        .zip(old["expires_at"].as_u64())
+                        .is_some_and(|(n, o)| n > o)
+            })
+        });
+    if !verified {
+        return Err("renewal_verification_failed".into());
+    }
+    Ok(json!({"event": "renewal", "verified": true, "apps": after["apps"]}))
 }
 
 #[cfg(test)]

@@ -1,0 +1,5 @@
+#!/bin/sh
+[ -n "$IPKG_INSTROOT" ] && exit 0
+/etc/init.d/airdock stop >/dev/null 2>&1 || true
+/etc/init.d/airdock disable >/dev/null 2>&1 || true
+exit 0

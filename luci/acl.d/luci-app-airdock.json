@@ -1,0 +1,17 @@
+{
+  "luci-app-airdock": {
+    "description": "Grant access to AirDock iOS manager",
+    "read": {
+      "uci": ["airdock"],
+      "ubus": {
+        "service": ["list"]
+      }
+    },
+    "write": {
+      "uci": ["airdock"],
+      "file": {
+        "/etc/init.d/airdock": ["exec"]
+      }
+    }
+  }
+}

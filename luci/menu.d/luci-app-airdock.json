@@ -1,0 +1,13 @@
+{
+  "admin/services/airdock": {
+    "title": "AirDock",
+    "order": 60,
+    "action": {
+      "type": "view",
+      "path": "airdock/main"
+    },
+    "depends": {
+      "acl": ["luci-app-airdock"]
+    }
+  }
+}

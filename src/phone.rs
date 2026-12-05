@@ -32,7 +32,7 @@ pub struct PhoneLink {
     pub misagent: MisagentClient,
     pub adapter: idevice::tcp::handle::AdapterHandle,
     pub hs: RsdHandshake,
-    _keep: Vec<Box<dyn Any>>,
+    _keep: Vec<Box<dyn Any + Send>>,
 }
 
 /// Query the installation database, not leftover provisioning profiles.
@@ -65,10 +65,36 @@ async fn ask_pin() -> String {
     String::new()
 }
 
-/// 通过已保存的远程配对文件经 Wi-Fi / WireGuard 连接 iOS 设备。
+/// 线程安全的单次设备连接参数（进程内调度严禁通过环境变量传参）。
+#[derive(Debug, Clone, Default)]
+pub struct ConnectOptions {
+    pub pairing_file: Option<String>,
+    pub expected_udid: Option<String>,
+    pub strict_target: bool,
+}
+
+impl ConnectOptions {
+    pub fn from_env() -> Self {
+        Self {
+            pairing_file: crate::env::var("PAIRING_FILE"),
+            expected_udid: crate::env::var("EXPECTED_UDID"),
+            strict_target: crate::env::var("STRICT_TARGET").as_deref() == Some("1"),
+        }
+    }
+}
+
+/// 通过已保存的远程配对文件经 Wi-Fi / WireGuard 连接 iOS 设备（兼容 CLI 环境变量）。
 pub async fn connect(addr: SocketAddr, pairing_path: &str) -> Result<PhoneLink, String> {
-    let override_path = crate::env::var("PAIRING_FILE");
-    let pairing_path = override_path.as_deref().unwrap_or(pairing_path);
+    connect_with(addr, pairing_path, &ConnectOptions::from_env()).await
+}
+
+/// 通过显式 `ConnectOptions` 连接指定 iOS 设备（线程安全，供单二进制进程内调度使用）。
+pub async fn connect_with(
+    addr: SocketAddr,
+    default_pairing: &str,
+    opts: &ConnectOptions,
+) -> Result<PhoneLink, String> {
+    let pairing_path = opts.pairing_file.as_deref().unwrap_or(default_pairing);
     if !Path::new(pairing_path).exists() {
         return Err(format!(
             "missing remote pairing file {pairing_path}: create it with `airdock pair-usb`"
@@ -109,9 +135,15 @@ pub async fn connect(addr: SocketAddr, pairing_path: &str) -> Result<PhoneLink, 
 
     let rsd_stream = adapter.connect(info.server_rsd_port).await.map_err(dbg)?;
     let mut hs = RsdHandshake::new(rsd_stream).await.map_err(dbg)?;
-    if let Some(expected) = crate::env::var("EXPECTED_UDID") {
-        let actual = hs.properties.get("UniqueDeviceID").and_then(|v| v.as_string()).unwrap_or("");
-        if actual != expected { return Err("device_identity_mismatch".into()); }
+    if let Some(expected) = opts.expected_udid.as_deref() {
+        let actual = hs
+            .properties
+            .get("UniqueDeviceID")
+            .and_then(|v| v.as_string())
+            .unwrap_or("");
+        if actual != expected {
+            return Err("device_identity_mismatch".into());
+        }
     }
     let misagent = MisagentClient::connect_rsd(&mut adapter, &mut hs)
         .await
@@ -190,13 +222,21 @@ fn write_last_addr(path: &Path, addr: SocketAddr) {
 pub async fn connect_auto(
     preferred: Option<SocketAddr>,
     pairing_path: &str,
+    say: impl FnMut(&str),
+) -> Result<(SocketAddr, PhoneLink), String> {
+    connect_auto_with(preferred, pairing_path, &ConnectOptions::from_env(), say).await
+}
+
+pub async fn connect_auto_with(
+    preferred: Option<SocketAddr>,
+    default_pairing: &str,
+    opts: &ConnectOptions,
     mut say: impl FnMut(&str),
 ) -> Result<(SocketAddr, PhoneLink), String> {
-    let override_path = crate::env::var("PAIRING_FILE");
-    let pairing_path = override_path.as_deref().unwrap_or(pairing_path);
-    if crate::env::var("STRICT_TARGET").as_deref() == Some("1") {
+    let pairing_path = opts.pairing_file.as_deref().unwrap_or(default_pairing);
+    if opts.strict_target {
         let address = preferred.ok_or("Explicit target address required")?;
-        let link = connect(address, pairing_path).await?;
+        let link = connect_with(address, pairing_path, opts).await?;
         return Ok((address, link));
     }
     if !Path::new(pairing_path).exists() {
@@ -214,7 +254,7 @@ pub async fn connect_auto(
         if let Ok(choice) = serde_json::from_str::<serde_json::Value>(&raw) {
             if let Some(address) = choice["address"].as_str().and_then(|s| s.parse::<SocketAddr>().ok()) {
                 if choice["mode"].as_str() == Some("manual") {
-                    let link = tokio::time::timeout(PER_TRY, connect(address, pairing_path))
+                    let link = tokio::time::timeout(PER_TRY, connect_with(address, pairing_path, opts))
                         .await
                         .map_err(|_| "selected device timed out".to_string())??;
                     write_last_addr(cache, address);
@@ -232,7 +272,7 @@ pub async fn connect_auto(
     }
     for addr in known {
         tried.push(addr);
-        match tokio::time::timeout(PER_TRY, connect(addr, pairing_path)).await {
+        match tokio::time::timeout(PER_TRY, connect_with(addr, pairing_path, opts)).await {
             Ok(Ok(link)) => {
                 write_last_addr(cache, addr);
                 return Ok((addr, link));
@@ -246,15 +286,13 @@ pub async fn connect_auto(
         say("Scanning local network for paired device...");
     }
 
-    // 不再启进程内 mdns-sd 守护线程（防止与软路由 avahi-daemon 冲突造成堆泄漏），
-    // 未指定目标时仅执行一次轻量 LAN 端口探测。
     let port = read_last_addr(cache).map(|a| a.port()).unwrap_or(49152);
     let mut found = scan_lan(port).await;
     found.retain(|a| !tried.contains(a));
     for addr in found {
         tried.push(addr);
         say(&format!("Found candidate device at {addr}, connecting..."));
-        match tokio::time::timeout(PER_TRY, connect(addr, pairing_path)).await {
+        match tokio::time::timeout(PER_TRY, connect_with(addr, pairing_path, opts)).await {
             Ok(Ok(link)) => {
                 write_last_addr(cache, addr);
                 return Ok((addr, link));
