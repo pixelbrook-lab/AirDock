@@ -50,7 +50,7 @@ const CRYPTEX_PAYLOAD_KEYS: [&str; 4] = [
 ];
 
 const DEFAULT_CRYPTEX_DDI_BASE_URL: &str =
-    "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex/Restore";
+    "https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/main/PersonalizedImages/Xcode_iOS_DDI_Cryptex";
 
 #[derive(Debug, Clone)]
 pub struct JitLaunchRequest {
