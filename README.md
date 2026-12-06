@@ -28,7 +28,7 @@ AirDock 是一个跑在 OpenWrt / iStoreOS 软路由上的轻量工具，用来�
 到 [Releases](https://github.com/pixelbrook-lab/AirDock/releases) 下载 `luci-app-airdock_<版本>_x86_64.ipk`，传到软路由后安装：
 
 ```sh
-opkg install ./luci-app-airdock_0.4.0-1_x86_64.ipk
+opkg install ./luci-app-airdock_0.4.1-1_x86_64.ipk
 ```
 
 装完后，安装脚本会自动生成一个随机管理密码（存放在 `/etc/airdock/credentials.json`，仅限本机 LuCI 代理访问），并自动配好 `uhttpd` 的大文件上传路径。
@@ -69,7 +69,7 @@ USBMUXD_SOCKET_ADDRESS=127.0.0.1:27015 airdock pair-usb
 ## 仓库里不包含什么
 
 - 本仓库全部代码以 **MIT** 协议开源，只包含 AirDock 自身源码与打包脚本。
-- 仓库和发行包里**不包含**任何第三方专有文件（例如 Apple DLL、Windows 组件、Linux 内核或预打包的 `/opt/akadi-vm` 虚拟机镜像）。如果你打算用纯本地 KVM 方案，可以按 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 里的分步教程自己构建。
+- 仓库和发行包里**不包含**任何第三方专有文件（例如 Apple DLL、Windows 组件、Linux 内核或预打包的 `/opt/akadi-vm` 虚拟机镜像）。如果你打算用纯本地 KVM 方案，仓库在 [tools/adi-vm-builder/](tools/adi-vm-builder/) 提供了开源构建脚本，跟着 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 里的 SSH 命令复制粘贴就能自己生成。
 
 ## 致谢
 

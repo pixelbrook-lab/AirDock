@@ -1,0 +1,13 @@
+REGEDIT4
+
+[HKEY_LOCAL_MACHINE\Software\Wow6432Node\Apple Inc.\Apple Application Support]
+"InstallDir"="C:\\Program Files\\Common Files\\Apple\\Apple Application Support\\"
+"Version"="8.7"
+
+[HKEY_LOCAL_MACHINE\Software\Wow6432Node\Apple Inc.\Internet Services]
+"InstallDir"="C:\\Program Files\\Common Files\\Apple\\Internet Services\\"
+"Version"="7.21.0.23"
+
+[HKEY_LOCAL_MACHINE\Software\Apple Inc.\Apple Application Support]
+"InstallDir"="C:\\Program Files\\Common Files\\Apple\\Apple Application Support\\"
+"Version"="8.7"

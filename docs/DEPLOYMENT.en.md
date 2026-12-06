@@ -13,7 +13,7 @@ This guide walks through setting up AirDock on a brand-new x86_64 OpenWrt / iSto
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases), copy it to `/tmp` on your router, and install it over SSH:
 
 ```sh
-opkg install /tmp/luci-app-airdock_0.4.0-1_x86_64.ipk
+opkg install /tmp/luci-app-airdock_0.4.1-1_x86_64.ipk
 ```
 
 The post-install script handles three things for you:
@@ -120,111 +120,105 @@ Here is how it works and how you can put one together yourself.
 
 ### Prerequisite Check
 
-Verify that your x86_64 router exposes KVM:
+SSH into your x86_64 router and check KVM support and free storage:
 
 ```sh
 ls -l /dev/kvm
+df -h /opt
 ```
 
-If `/dev/kvm` is missing, use **Option 2 (Docker)** instead.
+1. `/dev/kvm` must exist. If it is missing, use **Option 2 (Docker)** instead.
+2. Keep at least **2 GB** free under `/opt` (the read-only `/opt/akadi-vm` bundle is ~335 MB, and the first-run copy-on-write disk `machine.qcow2` under `/opt/airdock/data/native-adi/` uses ~1 GB).
 
-### Target Layout of `/opt/akadi-vm`
+### Copy-Paste SSH Commands to Build `/opt/akadi-vm`
 
-AirDock expects this directory layout (configurable via `option adi_runtime` in `/etc/config/airdock`):
+This repository ships an automated open-source builder under [tools/adi-vm-builder/](../tools/adi-vm-builder/) (C helper source, Wine registry template, portable OpenWrt QEMU fetcher, and shell builder). Run the commands below on **any x86_64 Linux machine with Docker** (a home NAS, a Linux PC, or the router itself if it runs Docker).
+
+#### Step 1: Clone the Builder and Generate `akadi-vm` (~5–10 Minutes)
+
+SSH into your Docker host and run:
+
+```sh
+# 1. Clone the open-source builder scripts
+mkdir -p ~/airdock-vm-work && cd ~/airdock-vm-work
+git clone --depth 1 https://github.com/pixelbrook-lab/AirDock.git
+mkdir -p out cache
+
+# 2. Build inside a disposable Debian container (leaves your host untouched)
+docker run --rm \
+  -v "$PWD/AirDock:/repo:ro" \
+  -v "$PWD/out:/out" \
+  -v "$PWD/cache:/cache" \
+  -e CACHE_DIR=/cache \
+  debian:bookworm-slim \
+  bash /repo/tools/adi-vm-builder/build-akadi-vm.sh /out/akadi-vm
+```
+
+> **Tips**:
+> - If a download drops midway, just re-run the exact same `docker run` command—downloaded files in `./cache` are reused automatically.
+> - If you already have Apple's official Windows `iCloudSetup.exe` (v7.21.0.23), drop it into `./cache/iCloudSetup.exe` to skip downloading it again.
+> - On a native Debian 12 box without Docker, run `sudo CACHE_DIR="$PWD/cache" bash AirDock/tools/adi-vm-builder/build-akadi-vm.sh "$PWD/out/akadi-vm"`.
+
+The script compiles the 32-bit helper, extracts Apple's components from the official installer, strips debug symbols from Wine to keep size down, packs an Alpine `linux-virt` kernel + `initramfs`, compresses `base-<SHA256>.qcow2`, fetches portable OpenWrt x86_64 musl QEMU binaries, and writes `runtime-manifest.json`. The finished folder is ~334 MB.
+
+#### Step 2: Copy `akadi-vm` to Your Router
+
+Replace `<router-ip>` with your router's IP address (for example `192.168.1.1`):
+
+```sh
+# If built on a NAS or another Linux machine:
+scp -r ~/airdock-vm-work/out/akadi-vm root@<router-ip>:/opt/akadi-vm
+
+# If built directly on the router via Docker:
+# mv ~/airdock-vm-work/out/akadi-vm /opt/akadi-vm
+```
+
+#### Step 3: Restart AirDock and Verify
+
+SSH into your router and run:
+
+```sh
+chmod -R a+rX /opt/akadi-vm
+/etc/init.d/airdock restart
+logread | grep -i airdock | tail -n 5
+wget -qO- http://127.0.0.1:8791/health; echo ""
+```
+
+Check for two things:
+1. `logread` prints **`local-adi: true`**.
+2. `wget` returns **`{"provider":"local-windows-adi","ready":true}`**.
+
+You are done. On the **very first sign-in**, the guest VM takes ~40 seconds to initialize its Wine prefix and provision a fresh random machine identity with Apple. Every subsequent wake-up takes **1–2 seconds**, and the VM powers off automatically after 30 seconds of idle time—so seeing no QEMU process in `ps` while idle is expected. You can safely delete `~/airdock-vm-work` on your build machine afterward.
+
+### Reference: Directory Layout & Serial Protocol
+
+For anyone inspecting or customizing the runtime:
 
 ```text
 /opt/akadi-vm/
 ├── runtime-manifest.json          # Declares the base qcow2 filename and expected SHA-256
-├── vmlinuz                        # x86_64 Linux kernel with virtio-blk and virtio-console
-├── initramfs                      # Boots, mounts /dev/vda, and runs the serial handler loop
-├── base-<64-hex-sha256>.qcow2     # Read-only base disk (minimal Linux + Wine + Apple DLLs + helper)
-├── apple-root.cer                 # Apple Root CA certificate (DER or PEM)
+├── vmlinuz                        # Alpine x86_64 linux-virt kernel
+├── initramfs                      # Mounts /dev/vda and hands off to /init via switch_root
+├── base-<64-hex-sha256>.qcow2     # Read-only base disk (BusyBox + Wine wow64 + Apple DLLs + helper)
+├── apple-root.cer                 # Apple Root CA certificate (DER)
 └── qemu/
     └── usr/
         ├── bin/
-        │   ├── qemu-system-x86_64
-        │   └── qemu-img
-        ├── lib/                   # Shared libraries needed by QEMU (loaded via LD_LIBRARY_PATH)
-        └── share/qemu/            # QEMU firmware blobs (BIOS, kvmvapic.bin, etc.)
+        │   ├── qemu-system-x86_64 # Portable OpenWrt musl QEMU binary
+        │   └── qemu-img           # Copy-on-write overlay tool
+        ├── lib/                   # Shared musl libraries loaded via LD_LIBRARY_PATH
+        └── share/qemu/            # QEMU SeaBIOS firmware blobs
 ```
 
-### Step-by-Step Build Instructions
-
-Build the runtime on a regular x86_64 Linux machine or VM, then copy `/opt/akadi-vm` to your router.
-
-#### Step 1: Prepare Portable QEMU (`qemu/`)
-
-OpenWrt firmware usually does not include a full x86_64 QEMU package, so AirDock invokes binaries from `/opt/akadi-vm/qemu/usr/bin/`.
-1. Install `qemu-system-x86` and `qemu-utils` on a compatible x86_64 Linux environment.
-2. Copy `qemu-system-x86_64` and `qemu-img` into `qemu/usr/bin/`, and copy `/usr/share/qemu/*` into `qemu/usr/share/qemu/`.
-3. Run `ldd` on both binaries and copy their required `.so` dependencies into `qemu/usr/lib/` (if you use statically linked QEMU binaries, leave `qemu/usr/lib/` empty).
-
-#### Step 2: Create the Base Disk Image (`base.qcow2`)
-
-1. Create a sparse disk image:
-   ```sh
-   qemu-img create -f qcow2 base.qcow2 512M
-   ```
-2. Install a minimal Linux root filesystem (Alpine or stripped Debian) plus `wine` inside the image.
-3. Download the official **Windows iTunes / iCloud installer** from Apple, extract the Apple Application Support DLLs (`CoreADI.dll`, `CoreFoundation.dll`, etc.), and place them in your Wine prefix.
-4. Add a small helper binary/script inside the image that invokes the ADI provisioning, resync, and OTP routines and stores machine state persistently on the mounted disk.
-
-#### Step 3: Build `vmlinuz` and the `initramfs` Serial Loop
-
-AirDock launches QEMU with these fixed virtual devices (see [src/adi_local.rs](../src/adi_local.rs)):
-- Disk: `-drive file=<machine.qcow2>,if=virtio,format=qcow2` (appears as `/dev/vda`)
-- Serial channel: `-device virtserialport,bus=virtio-serial0.0,chardev=adi,name=org.altkeeper.adi,nr=1` (appears as `/dev/virtio-ports/org.altkeeper.adi`)
-- Machine UUID: `-uuid <device_uuid>`
-- Network: `-nic none`
-
-Your kernel needs `VIRTIO_PCI`, `VIRTIO_BLK`, `VIRTIO_CONSOLE`, and `HW_RANDOM_VIRTIO`. Your `initramfs` `/init` script should:
-1. Mount `/proc`, `/sys`, `/dev`, and `/dev/vda` (read-write).
-2. Open `/dev/virtio-ports/org.altkeeper.adi` and emit a single line: `READY`.
-3. Loop line-by-line on incoming commands and reply using this plain-text protocol (all binary blobs use single-line standard Base64):
+AirDock starts QEMU with `-drive file=<machine.qcow2>,if=virtio,format=qcow2`, `-nic none`, and a single `virtio-serial` channel named `org.altkeeper.adi` (`/dev/vport0p1` inside the guest). Host and guest exchange tab-delimited plain-text lines (binary payloads encoded as single-line standard Base64):
 
 | Host Command | Meaning | Expected Guest Reply |
 |---|---|---|
-| `O` | Request current OTP headers | `O  ` (empty fields) if not yet provisioned, or `O <mid_b64> <otp_b64>` |
-| `S <spim>` | Start machine provisioning | `S 0 <cpim_b64>` on success, or `S <nonzero_code>` |
-| `E <ptm> <tk>` | Finish provisioning and persist state to disk | `E 0` on success, or `E <nonzero_code>` |
-| `R <sim>` | Resync machine state with Apple | `R 0 <md_m_b64> <srm_b64>` on success, or `R <nonzero_code>` |
-| `Q` | Idle timeout (30 s) or daemon shutdown | Run `sync` and `poweroff -f` immediately |
-
-#### Step 4: Hash the Base Disk and Write `runtime-manifest.json`
-
-Once the base disk is shut down cleanly:
-
-```sh
-SHA=$(sha256sum base.qcow2 | awk '{print $1}')
-mv base.qcow2 "base-${SHA}.qcow2"
-cat > runtime-manifest.json <<EOF
-{
-  "schema": 1,
-  "provider": "local-windows-adi",
-  "golden_filename": "base-${SHA}.qcow2",
-  "golden_sha256": "${SHA}",
-  "public_runtime_only": true,
-  "guest_memory_mib": 256,
-  "requires_kvm": true
-}
-EOF
-```
-
-#### Step 5: Add `apple-root.cer`
-
-Download **Apple Root CA** from [Apple PKI](https://www.apple.com/certificateauthority/) (DER or PEM) and save it as `/opt/akadi-vm/apple-root.cer`.
-
-#### Step 6: Copy to the Router and Verify
-
-Copy the completed directory to `/opt/akadi-vm/` on your router and restart AirDock:
-
-```sh
-/etc/init.d/airdock restart
-logread | grep -i airdock | tail -n 5
-wget -qO- http://127.0.0.1:8791/health
-```
-
-You should see `local-adi: true` in the log and `{"provider":"local-windows-adi","ready":true}` from `127.0.0.1:8791/health`. Seeing no QEMU process in `ps` while idle is expected—it starts on demand and shuts down 30 seconds after finishing.
+| `O` | Request current OTP headers | `O\t\t` if unprovisioned, or `O\t<mid_b64>\t<otp_b64>` |
+| `S <spim>` | Start machine provisioning | `S\t0\t<cpim_b64>` on success, or `S\t<nonzero_code>\t` |
+| `E <ptm> <tk>` | Finish provisioning and save state to disk | `E\t0` on success, or `E\t<nonzero_code>` |
+| `R <sim>` | Resync machine state with Apple | `R\t0\t<md_m_b64>\t<srm_b64>` on success, or `R\t<nonzero_code>\t\t` |
+| `Q` | Idle timeout (30 s) or daemon shutdown | Stop Wine, run `sync`, and `poweroff -f` immediately |
 
 ### Reusing on Another Router (Privacy Boundary)
 

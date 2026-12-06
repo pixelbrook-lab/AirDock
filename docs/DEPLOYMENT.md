@@ -13,7 +13,7 @@
 去仓库的 [Releases](https://github.com/pixelbrook-lab/AirDock/releases) 下载 `luci-app-airdock_<版本>_x86_64.ipk`，传到软路由的 `/tmp` 目录，SSH 登录后执行：
 
 ```sh
-opkg install /tmp/luci-app-airdock_0.4.0-1_x86_64.ipk
+opkg install /tmp/luci-app-airdock_0.4.1-1_x86_64.ipk
 ```
 
 安装脚本会自动帮你做好三件事：
@@ -123,123 +123,112 @@ procd_append_param env AIRDOCK_ANISETTE_URL="http://192.168.1.10:6969"
 4. **给新软路由或别人的 Apple ID 用会不会串号？**  
    不会。`/opt/akadi-vm` 是一个**只读的干净底座**，里面没有账号也没有机器码。换到一台新软路由后，AirDock 第一次启动时会自己随机生成一套全新的机器码存进 `/opt/airdock/data/native-adi/identity.json`，并基于只读底座派生出一块新的差分磁盘 `machine.qcow2`。不同路由器和不同 Apple ID 各自独立。
 
-### 2. 动手前先确认软路由支持 KVM
+### 2. 动手前先确认软路由满足两个条件
 
-在软路由 SSH 里运行：
+通过 SSH 登录你的软路由，运行下面两条命令：
 
 ```sh
 ls -l /dev/kvm
+df -h /opt
 ```
 
-能看到 `/dev/kvm` 存在才能继续。如果提示不存在，说明你的软路由没开硬件虚拟化（或架构不是 x86_64），请回头用上面的 **方案 2（Docker）**。
+1. `ls -l /dev/kvm` 必须能看到 `/dev/kvm` 设备。如果提示 `No such file or directory`，说明你的软路由没开硬件虚拟化（或不是 x86_64 架构），请回头选 **方案 2（Docker）**。
+2. `/opt` 所在分区建议至少有 **2 GB** 可用空间（生成的 `/opt/akadi-vm` 只读底座约 335 MB，首次登录时系统会在 `/opt/airdock/data/native-adi/` 里自动生成约 1 GB 的差分运行盘 `machine.qcow2`）。
 
-### 3. 你最终要拼出来的 `/opt/akadi-vm` 目录结构
+### 3. 照抄 SSH 命令：从零自动构建 `/opt/akadi-vm`
 
-AirDock 启动时会去读 `/opt/akadi-vm`（也可以在 `/etc/config/airdock` 里改 `adi_runtime` 路径）。整个目录里只有下面这些文件：
+仓库在 [tools/adi-vm-builder/](../tools/adi-vm-builder/) 里准备好了全自动构建脚本（包含纯 C 辅助源码、注册表模板、OpenWrt 便携 QEMU 拉取器与一键组装脚本）。你不需要懂编译，只要找一台**装了 Docker 的 x86_64 Linux 机器**（你家里的 NAS、Ubuntu/Debian 电脑，或者软路由本机装了 Docker 也行），按顺序复制下面几段命令即可。
+
+#### 第 1 步：拉取仓库并启动构建容器（耗时约 5–10 分钟）
+
+在有 Docker 的那台机器上（SSH 登录进去后）直接复制运行：
+
+```sh
+# 1. 下载本仓库里的开源构建脚本
+mkdir -p ~/airdock-vm-work && cd ~/airdock-vm-work
+git clone --depth 1 https://github.com/pixelbrook-lab/AirDock.git
+mkdir -p out cache
+
+# 2. 在一次性 Debian 容器里全自动构建（不会污染你本机系统）
+docker run --rm \
+  -v "$PWD/AirDock:/repo:ro" \
+  -v "$PWD/out:/out" \
+  -v "$PWD/cache:/cache" \
+  -e CACHE_DIR=/cache \
+  debian:bookworm-slim \
+  bash /repo/tools/adi-vm-builder/build-akadi-vm.sh /out/akadi-vm
+```
+
+> **命令说明（可选）**：
+> - 如果构建过程中网络中断，直接重新执行上面这条 `docker run` 命令即可，已经下好的安装包保存在 `./cache` 里会自动复用，不用重头下载。
+> - 如果你手头已经自己下好了苹果官方 Windows 版 `iCloudSetup.exe`（v7.21.0.23），可以把它放进 `./cache/iCloudSetup.exe`，脚本会自动直接读取，不用再联网下。
+> - 如果你用的是原生 Debian 12 机器、不想套 Docker，也可以直接运行：`sudo CACHE_DIR="$PWD/cache" bash AirDock/tools/adi-vm-builder/build-akadi-vm.sh "$PWD/out/akadi-vm"`。
+
+脚本总共会依次完成 7 步：编译 32 位辅助程序 → 提取官方 iCloud 组件 → 精简 Wine 调试符号 → 拉取 Alpine 内核并打包 `initramfs` → 压出只读基础盘 `base-<SHA256>.qcow2` → 拉取 OpenWrt 便携 QEMU → 生成 `runtime-manifest.json`。
+
+看到最后打印出 **`构建完成！输出目录：/out/akadi-vm`**（总大小约 `334 MB`），就说明做好了。
+
+#### 第 2 步：把生成的 `akadi-vm` 拷进软路由
+
+把下面命令里的 `<软路由IP>` 换成你自己的路由器地址（例如 `192.168.1.1`）：
+
+```sh
+# 情况 A：你在 NAS 或另一台电脑上构建的，通过 SCP 传到软路由：
+scp -r ~/airdock-vm-work/out/akadi-vm root@<软路由IP>:/opt/akadi-vm
+
+# 情况 B：如果你是直接在软路由本机的 Docker 里构建的，直接移动即可：
+# mv ~/airdock-vm-work/out/akadi-vm /opt/akadi-vm
+```
+
+#### 第 3 步：重启 AirDock 并确认已切换成本地模式
+
+SSH 登录你的软路由，复制执行下面 4 行：
+
+```sh
+chmod -R a+rX /opt/akadi-vm
+/etc/init.d/airdock restart
+logread | grep -i airdock | tail -n 5
+wget -qO- http://127.0.0.1:8791/health; echo ""
+```
+
+核对两条输出：
+1. `logread` 里能看到 **`local-adi: true`**；
+2. `wget` 返回 **`{"provider":"local-windows-adi","ready":true}`**。
+
+这就大功告成了！接下来去 LuCI 网页登录或续签即可：
+- **第一次使用时**，小虚拟机会花大约 **40 秒** 初始化一次本地 Wine 环境并向苹果登记这台路由器的随机机器码，请耐心等它转完。
+- **以后每次自动续签或登录**，小虚拟机只需 **1–2 秒** 就能拉起算完，闲置 30 秒后自动关机，平时用 `ps` 看不到 QEMU 进程是完全正常的。
+- 构建完成后，另一台电脑或 NAS 上的临时工作目录 `~/airdock-vm-work` 可以直接 `rm -rf ~/airdock-vm-work` 删掉。
+
+### 4. 进阶参考：`/opt/akadi-vm` 里面装了什么、怎么和 AirDock 通信
+
+如果你好奇上面的脚本到底拼出了什么，或者想自己定制，这里列出完整目录与协议规格：
 
 ```text
 /opt/akadi-vm/
-├── runtime-manifest.json          # 清单文件：告诉 AirDock 基础盘叫什么、SHA-256 是多少
-├── vmlinuz                        # 迷你虚拟机的 x86_64 Linux 内核（需支持 virtio 硬盘和串口）
-├── initramfs                      # 开机引导包：挂载磁盘并启动串口问答脚本
-├── base-<64位SHA256>.qcow2        # 只读基础磁盘（装了精简 Linux + Wine + Apple DLL + helper）
+├── runtime-manifest.json          # 清单文件：记录基础盘文件名与 SHA-256 校验值
+├── vmlinuz                        # Alpine x86_64 linux-virt 内核
+├── initramfs                      # 引导包：挂载 /dev/vda 并移交控制权给根文件系统 /init
+├── base-<64位SHA256>.qcow2        # 只读基础磁盘（精简 BusyBox + Wine wow64 + Apple DLL + helper）
 ├── apple-root.cer                 # 苹果官方根证书（AirDock 连苹果服务器时验真用）
 └── qemu/
     └── usr/
         ├── bin/
-        │   ├── qemu-system-x86_64 # 虚拟机主程序
+        │   ├── qemu-system-x86_64 # OpenWrt musl 版虚拟机主程序
         │   └── qemu-img           # 创建差分盘的工具
-        ├── lib/                   # qemu 用到的动态库（AirDock 启动时会自动填 LD_LIBRARY_PATH）
-        └── share/qemu/            # QEMU BIOS 固件目录（如 bios-256k.bin、kvmvapic.bin 等）
+        ├── lib/                   # QEMU 依赖的 musl 动态库（AirDock 启动时自动注入 LD_LIBRARY_PATH）
+        └── share/qemu/            # QEMU SeaBIOS 等固件文件
 ```
 
-### 4. 一步一步亲手制作这套底座
-
-制作过程建议在一台普通的 Linux 电脑或虚拟机（比如 Ubuntu / Debian x86_64）上完成，最后把整文件夹拷进软路由的 `/opt/akadi-vm/`。
-
-#### 第 1 步：准备便携版 QEMU（`qemu/` 目录）
-
-因为很多 OpenWrt / iStoreOS 固件默认不带完整 QEMU，AirDock 直接调用 `/opt/akadi-vm/qemu/usr/bin/` 里的程序。
-
-1. 在同为 x86_64 的 Linux 机器上（建议与目标内核相近的 Debian / Alpine / OpenWrt SDK 环境）安装 `qemu-system-x86` 和 `qemu-utils`。
-2. 把 `qemu-system-x86_64`、`qemu-img` 拷进 `qemu/usr/bin/`，把 `/usr/share/qemu` 下的 BIOS 固件拷进 `qemu/usr/share/qemu/`。
-3. 用 `ldd $(which qemu-system-x86_64) $(which qemu-img)` 查出它们依赖的 `.so` 动态库，全部拷进 `qemu/usr/lib/`（如果你使用静态编译的 QEMU，则只需保留空的 `qemu/usr/lib/` 目录）。
-
-#### 第 2 步：准备基础磁盘镜像 `base.qcow2`（装 Wine 与 ADI 计算程序）
-
-1. 先新建一块精简磁盘（比如 512 MB 的 qcow2 镜像，实际占用不到 100 MB）：
-   ```sh
-   qemu-img create -f qcow2 base.qcow2 512M
-   ```
-2. 在里面装一套极简 32 位/64 位 Linux 根文件系统（例如 Alpine 或精简 Debian），安装 `wine`。
-3. 从苹果官网下载正版 **Windows 版 iTunes / iCloud 安装包**，用 `7z` 或 `msiexec` 解包提取出 Apple Application Support 里的 `CoreADI.dll`、`CoreFoundation.dll` 等依赖库，放进 Wine 运行目录。
-4. 在镜像里准备一个小型 helper 程序（调用上述 DLL 里的 ADI 初始化、注册、同步与 OTP 生成函数，把状态文件持久保存在这块磁盘上），由下面的串口脚本按行调用。
-
-#### 第 3 步：编写内核 `vmlinuz` 与开机串口脚本 `initramfs`
-
-AirDock 拉起虚拟机时，会传入下面这组固定硬件参数（可在 [src/adi_local.rs](../src/adi_local.rs) 核对）：
-- 磁盘：`-drive file=<machine.qcow2>,if=virtio,format=qcow2`（虚拟机里看到的是 `/dev/vda`）
-- 串口通道：`-device virtserialport,bus=virtio-serial0.0,chardev=adi,name=org.altkeeper.adi,nr=1`（虚拟机里看到的是 `/dev/virtio-ports/org.altkeeper.adi`）
-- 机器 UUID：`-uuid <device_uuid>`（宿主机为每台软路由随机生成的唯一设备 ID）
-- 无网卡：`-nic none`
-
-所以你的 `vmlinuz` 需要启用 `VIRTIO_PCI`、`VIRTIO_BLK`、`VIRTIO_CONSOLE`、`VIRTIO_NET`(可关) 与 `HW_RANDOM_VIRTIO`；`initramfs` 里的 `/init` 脚本只需要做四件事：
-1. 挂载 `/proc`、`/sys`、`/dev` 以及可读写的 `/dev/vda`（差分盘，存放每台机器独有的注册状态）。
-2. 打开 `/dev/virtio-ports/org.altkeeper.adi`，先往外输出一行 `READY` 告诉 AirDock “我开机好了”。
-3. 死循环逐行读取串口收到的命令，调用 Wine 里的 ADI helper 处理，按下面的**纯文本行协议**写回结果（所有二进制数据都用标准 Base64 编码，不换行）：
+AirDock 启动虚拟机时固定挂载 `/dev/vda`（写时复制差分盘 `machine.qcow2`）、无网卡（`-nic none`），以及一条名为 `org.altkeeper.adi` 的虚拟串口通道（虚拟机内 `/dev/vport0p1`），两边按 Tab 分隔的纯文本行协议对话（所有二进制字段用单行标准 Base64 编码）：
 
 | 宿主机发什么 | 什么意思 | 虚拟机回什么 |
 |---|---|---|
-| `O` | 算一次当前校验头（OTP） | 还没注册过就回 `O  `（空字段）；已注册则回 `O <mid的Base64> <otp的Base64>` |
-| `S <spim>` | 开始新机器注册（宿主机刚从苹果拿到 `spim`） | 成功回 `S 0 <cpim的Base64>`；失败回 `S <非0错误码>` |
-| `E <ptm> <tk>` | 结束注册（把苹果下发的 `ptm` 和 `tk` 写入差分盘保存） | 成功回 `E 0`；失败回 `E <非0错误码>` |
-| `R <sim>` | 苹果要求重新同步时钟/状态时触发 | 成功回 `R 0 <md_m的Base64> <srm的Base64>`；失败回 `R <非0错误码>` |
-| `Q` | 闲置 30 秒或 AirDock 退出，准备关机 | 执行 `sync` 把磁盘落盘，然后 `poweroff -f` 立刻关机 |
-
-#### 第 4 步：算 SHA-256，写 `runtime-manifest.json`
-
-基础盘定型关机后，算一次它的哈希并按格式重命名：
-
-```sh
-SHA=$(sha256sum base.qcow2 | awk '{print $1}')
-mv base.qcow2 "base-${SHA}.qcow2"
-cat > runtime-manifest.json <<EOF
-{
-  "schema": 1,
-  "provider": "local-windows-adi",
-  "golden_filename": "base-${SHA}.qcow2",
-  "golden_sha256": "${SHA}",
-  "public_runtime_only": true,
-  "guest_memory_mib": 256,
-  "requires_kvm": true
-}
-EOF
-```
-
-#### 第 5 步：放入苹果根证书 `apple-root.cer`
-
-从苹果官方证书站 [Apple PKI](https://www.apple.com/certificateauthority/) 下载 **Apple Root CA**（DER 或 PEM 格式均可），保存为 `/opt/akadi-vm/apple-root.cer`。AirDock 发往 `gsa.apple.com` 的请求会用它校验证书。
-
-#### 第 6 步：拷到软路由并验证是否通了
-
-把整个目录传到软路由的 `/opt/akadi-vm/`，重启 AirDock：
-
-```sh
-/etc/init.d/airdock restart
-```
-
-跑两条命令检查结果：
-
-```sh
-# 1. 看启动日志里是不是已经识别到了本地模式（应出现 local-adi: true）
-logread | grep -i airdock | tail -n 5
-
-# 2. 检查本机 8791 回环接口有没有起来
-wget -qO- http://127.0.0.1:8791/health
-# 正常会输出：{"provider":"local-windows-adi","ready":true}
-```
-
-到这里就大功告成了。你平时 `ps` 看不到 QEMU 进程是正常的，只有在你登录或续签的那几十秒里它才会冒出来干活，干完 30 秒自己退出。
+| `O` | 算一次当前校验头（OTP） | 还没注册过回 `O\t\t`；已注册则回 `O\t<mid的Base64>\t<otp的Base64>` |
+| `S <spim>` | 开始新机器注册（宿主机刚从苹果拿到 `spim`） | 成功回 `S\t0\t<cpim的Base64>`；失败回 `S\t<非0错误码>\t` |
+| `E <ptm> <tk>` | 结束注册（把苹果下发的 `ptm` 和 `tk` 写入差分盘保存） | 成功回 `E\t0`；失败回 `E\t<非0错误码>` |
+| `R <sim>` | 苹果要求重新同步时钟/状态时触发 | 成功回 `R\t0\t<md_m的Base64>\t<srm的Base64>`；失败回 `R\t<非0错误码>\t\t` |
+| `Q` | 闲置 30 秒或 AirDock 退出，准备关机 | 结束 Wine、`sync` 落盘后 `poweroff -f` 立刻关机 |
 
 ### 5. 换新软路由时怎么复用？哪些绝对不能拷给别人？
 

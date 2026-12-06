@@ -30,6 +30,7 @@ use crate::PAIRING_FILE;
 
 const DVT_RSD_SERVICE: &str = "com.apple.instruments.dtservicehub";
 const DEBUGPROXY_RSD_SERVICE: &str = "com.apple.internal.dt.remote.debugproxy";
+const CRYPTEXD_RSD_SERVICE: &str = "com.apple.security.cryptexd.remote";
 
 /// ARM64 `brk #0xf00d` 机器码：`0xd420_0000 | (0xf00d << 5) == 0xd43e_01a0`。
 const BRK_F00D_INSN: u32 = 0xd43e_01a0;
@@ -249,6 +250,22 @@ fn prop(link: &PhoneLink, key: &str) -> String {
         .to_string()
 }
 
+fn device_os_version(link: &PhoneLink) -> String {
+    let pv = prop(link, "ProductVersion");
+    if !pv.is_empty() {
+        pv
+    } else {
+        prop(link, "OSVersion")
+    }
+}
+
+fn should_use_cryptex_ddi(os_ver: &str, has_cryptexd_service: bool) -> bool {
+    if has_cryptexd_service {
+        return true;
+    }
+    version_tuple(os_ver).unwrap_or((0, 0, 0)) >= (26, 4, 0)
+}
+
 fn has_jit_services(link: &PhoneLink) -> bool {
     link.hs.services.contains_key(DVT_RSD_SERVICE)
         && link.hs.services.contains_key(DEBUGPROXY_RSD_SERVICE)
@@ -318,11 +335,11 @@ async fn ensure_ddi_and_services(
         return Ok((link, false));
     }
 
-    let os_ver = prop(&link, "ProductVersion");
-    let tuple = version_tuple(&os_ver).unwrap_or((0, 0, 0));
+    let os_ver = device_os_version(&link);
+    let has_cryptexd = link.hs.services.contains_key(CRYPTEXD_RSD_SERVICE);
     let mut mounted_now = false;
 
-    if tuple >= (26, 4, 0) {
+    if should_use_cryptex_ddi(&os_ver, has_cryptexd) {
         let already = cryptexd::installed_ddi(&mut link.adapter, &mut link.hs)
             .await
             .map_err(|e| format!("查询设备 Cryptex DDI 状态失败: {e:?}"))?;
@@ -427,7 +444,7 @@ pub async fn launch_and_enable_jit(
             n
         }
     };
-    let device_os = prop(&link, "ProductVersion");
+    let device_os = device_os_version(&link);
 
     // 1. 启动后台 HeartbeatClient 保活任务（防远程连接在调试期间休眠断开）
     let hb_handle = match HeartbeatClient::connect_rsd(&mut link.adapter, &mut link.hs).await {
@@ -930,5 +947,19 @@ mod tests {
         assert!(is_safe_rel_path("Firmware/044-04998-038.dmg.trustcache"));
         assert!(!is_safe_rel_path("../etc/passwd"));
         assert!(!is_safe_rel_path("/abs/path"));
+    }
+
+    #[test]
+    fn cryptex_ddi_selection_handles_os_version_and_service_fallback() {
+        assert!(should_use_cryptex_ddi("27.0", false));
+        assert!(should_use_cryptex_ddi("26.4", false));
+        assert!(should_use_cryptex_ddi("26.4.1", false));
+        // 即使系统版本号键缺失或返回空字符串，只要 RSD 服务表暴露 cryptexd 仍必须走 Cryptex1 分支
+        assert!(should_use_cryptex_ddi("", true));
+        assert!(should_use_cryptex_ddi("18.3", true));
+        // 老系统且无 cryptexd 服务才回落至 Personalized DDI
+        assert!(!should_use_cryptex_ddi("18.3", false));
+        assert!(!should_use_cryptex_ddi("26.3.1", false));
+        assert!(!should_use_cryptex_ddi("", false));
     }
 }

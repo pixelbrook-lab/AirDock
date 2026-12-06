@@ -28,7 +28,7 @@ For a plain-language walkthrough—including step-by-step instructions to build 
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases) and install it on your router:
 
 ```sh
-opkg install ./luci-app-airdock_0.4.0-1_x86_64.ipk
+opkg install ./luci-app-airdock_0.4.1-1_x86_64.ipk
 ```
 
 On a fresh router, the post-install script generates a random PIN in `/etc/airdock/credentials.json` (`0600`, bound to `127.0.0.1` for LuCI proxy access) and adds the `/airdock-stream` streaming upload prefix to `uhttpd`.
@@ -69,7 +69,7 @@ Expand **Remote JIT & iPad Shortcuts** on the page:
 ## What Is Not Included
 
 - This repository is published under the **MIT** license and contains only AirDock's source code and packaging scripts.
-- No proprietary binaries (Apple DLLs, Windows components, Linux kernels, or prebuilt `/opt/akadi-vm` VM images) are bundled in this repo or its releases. If you want a fully self-contained KVM setup, follow the step-by-step build guide in [docs/DEPLOYMENT.en.md](docs/DEPLOYMENT.en.md).
+- No proprietary binaries (Apple DLLs, Windows components, Linux kernels, or prebuilt `/opt/akadi-vm` VM images) are bundled in this repo or its releases. If you want a fully self-contained KVM setup, this repository includes open-source builder scripts under [tools/adi-vm-builder/](tools/adi-vm-builder/)—follow the copy-paste SSH commands in [docs/DEPLOYMENT.en.md](docs/DEPLOYMENT.en.md) to build your own.
 
 ## Acknowledgements
 
