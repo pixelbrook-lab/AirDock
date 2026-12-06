@@ -21,18 +21,34 @@ The post-install script handles three things for you:
 2. Appends a `/airdock-stream` same-origin upload prefix to `/etc/config/uhttpd` without touching your existing routes.
 3. Enables the single `procd` daemon and clears the LuCI cache.
 
-### Step 2: Pair Your iPhone or iPad Over USB (One Time)
+### Step 2: Pair Using Your Regular Computer's USB (No Need to Plug Into the Router)
 
-iOS requires one wired trust handshake before it accepts wireless connections. Plug your device into the router's USB port (or run this step on any Linux machine with `usbmuxd` and copy the resulting plist over):
+iOS requires one wired trust handshake before it accepts wireless connections, **but you do not need to plug your device into the router's USB port** (most routers do not ship with `usbmuxd` anyway). Plug your device into your everyday computer and forward its USB mux socket to the router over SSH for a few seconds:
+
+1. Connect your iPhone or iPad to your computer, unlock it, and tap **Trust** (on Windows, make sure iTunes or Apple Devices is installed; macOS works out of the box).
+2. From your computer's terminal, open an SSH session to the router with reverse port forwarding:
+
+```sh
+# Windows (Apple Mobile Device Service listens on 127.0.0.1:27015):
+ssh -R 27015:127.0.0.1:27015 root@<router-ip>
+
+# macOS (forward the built-in usbmuxd socket):
+ssh -R 27015:/var/run/usbmuxd root@<router-ip>
+
+# Linux (with usbmuxd running):
+ssh -R 27015:/var/run/usbmuxd root@<router-ip>
+```
+
+3. Inside that router SSH session, run:
 
 ```sh
 mkdir -p /opt/airdock/data
 chmod 700 /opt/airdock/data
 cd /opt/airdock/data
-airdock pair-usb
+USBMUXD_SOCKET_ADDRESS=127.0.0.1:27015 airdock pair-usb
 ```
 
-Unlock your device and tap **Trust**. Once `rp-pairing.plist` is created, unplug the cable. Everything after this runs over Wi-Fi or WireGuard.
+Once `rp-pairing.plist` is created in `/opt/airdock/data/`, unplug the cable and close SSH. Everything after this runs wirelessly over Wi-Fi or WireGuard.
 
 > Make sure **Settings → Privacy & Security → Developer Mode** is turned on on your iOS device.
 

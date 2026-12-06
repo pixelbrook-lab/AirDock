@@ -21,20 +21,36 @@ opkg install /tmp/luci-app-airdock_0.4.0-1_x86_64.ipk
 2. 自动在 `/etc/config/uhttpd` 里加上一条大文件上传通道（`/airdock-stream`），不影响你路由器原有的其他页面。
 3. 启动 `airdock` 服务并刷新 LuCI 菜单。
 
-### 第 2 步：用数据线配对一次 iPhone / iPad
+### 第 2 步：用你平时的电脑配对一次 iPhone / iPad（不用插软路由）
 
 苹果系统有一个安全限制：**无线连接设备之前，必须插线信任一次**。
 
-把 iPhone / iPad 用数据线接到软路由 USB 口（如果软路由没有装 `usbmuxd`，也可以在电脑的 Linux 环境里跑完这一步再把生成的配对文件拷到软路由）：
+但**不需要把 iPhone / iPad 拿到弱电箱去插软路由的 USB 口**（绝大多数软路由本身也没装 `usbmuxd`）。直接插在你平时用的电脑上，通过 SSH 把电脑的 USB 连接临时借给软路由用几秒就行：
+
+1. 把 iPhone / iPad 插到你的电脑上，解锁并点“信任此电脑”（Windows 电脑需已安装 iTunes 或微软商店的 Apple Devices；macOS 直接可用）。
+2. 在你的电脑终端里输入下面对应系统的命令，连上软路由并做临时端口转发：
+
+```sh
+# Windows 电脑（Apple Mobile Device Service 默认监听本机 27015 端口）：
+ssh -R 27015:127.0.0.1:27015 root@<软路由IP>
+
+# macOS 电脑（转发自带的 usbmuxd）：
+ssh -R 27015:/var/run/usbmuxd root@<软路由IP>
+
+# Linux 电脑（需已运行 usbmuxd）：
+ssh -R 27015:/var/run/usbmuxd root@<软路由IP>
+```
+
+3. 在刚连进去的软路由命令行里运行：
 
 ```sh
 mkdir -p /opt/airdock/data
 chmod 700 /opt/airdock/data
 cd /opt/airdock/data
-airdock pair-usb
+USBMUXD_SOCKET_ADDRESS=127.0.0.1:27015 airdock pair-usb
 ```
 
-手机上弹出“信任此电脑”就点信任并输锁屏密码。命令跑完会在当前目录生成 `rp-pairing.plist`。之后拔掉数据线就行，平时全靠 Wi-Fi 或 WireGuard 无线连。
+命令跑完会在 `/opt/airdock/data/` 里生成 `rp-pairing.plist`。之后拔掉数据线、关掉 SSH 窗口就行，平时全靠 Wi-Fi 或 WireGuard 无线连。
 
 > 记得在 iPhone / iPad 的 **设置 → 隐私与安全性 → 开发者模式** 中把开发者模式打开（重启一次生效），否则无法安装或调试侧载应用。
 

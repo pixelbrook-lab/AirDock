@@ -33,17 +33,27 @@ opkg install ./luci-app-airdock_0.4.0-1_x86_64.ipk
 
 装完后，安装脚本会自动生成一个随机管理密码（存放在 `/etc/airdock/credentials.json`，仅限本机 LuCI 代理访问），并自动配好 `uhttpd` 的大文件上传路径。
 
-### 2. 插一次数据线完成配对
+### 2. 用自己电脑插一次线完成配对（不用插软路由）
 
-苹果规定无线连接前必须插线信任一次。把 iPhone / iPad 插到软路由的 USB 口，解锁并点“信任”，在软路由 SSH 里运行：
+苹果规定无线连接前必须插线信任一次，但**不需要把手机拿到软路由旁边**。直接把 iPhone / iPad 插在你平时用的电脑上（Windows 装好 iTunes 或 Apple Devices，macOS 自带），先在手机上点“信任此电脑”，然后在电脑终端通过 SSH 把本机 USB 服务临时借给软路由 10 秒：
+
+```sh
+# Windows 电脑（Apple 服务默认监听本机 27015 端口）：
+ssh -R 27015:127.0.0.1:27015 root@<软路由IP>
+
+# macOS 电脑（转发系统的 usbmuxd 套接字）：
+ssh -R 27015:/var/run/usbmuxd root@<软路由IP>
+```
+
+连进软路由后，执行配对命令：
 
 ```sh
 mkdir -p /opt/airdock/data && chmod 700 /opt/airdock/data
 cd /opt/airdock/data
-airdock pair-usb
+USBMUXD_SOCKET_ADDRESS=127.0.0.1:27015 airdock pair-usb
 ```
 
-看到生成 `rp-pairing.plist` 就可以拔掉数据线了，以后全程无线操作。
+看到生成 `rp-pairing.plist` 就可以拔掉数据线、退出 SSH 了，以后全程无线连接。
 
 ### 3. 打开网页登录 Apple ID
 

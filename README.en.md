@@ -33,17 +33,27 @@ opkg install ./luci-app-airdock_0.4.0-1_x86_64.ipk
 
 On a fresh router, the post-install script generates a random PIN in `/etc/airdock/credentials.json` (`0600`, bound to `127.0.0.1` for LuCI proxy access) and adds the `/airdock-stream` streaming upload prefix to `uhttpd`.
 
-### 2. Pair Your Device Over USB (Once)
+### 2. Pair Over Your Computer's USB (No Need to Plug Into the Router)
 
-iOS requires one wired trust handshake before wireless connections are allowed. Plug your device into the router via USB, unlock it, tap Trust, and run:
+iOS requires one wired trust handshake before wireless connections are allowed, but **you do not need to plug your device into the router itself**. Plug your iPhone or iPad into your regular computer (Windows with iTunes / Apple Devices installed, or macOS), unlock it and tap Trust, then forward your computer's `usbmuxd` socket to the router over SSH for a few seconds:
+
+```sh
+# On Windows (Apple Mobile Device Service listens on 127.0.0.1:27015):
+ssh -R 27015:127.0.0.1:27015 root@<router-ip>
+
+# On macOS (forward the built-in usbmuxd socket):
+ssh -R 27015:/var/run/usbmuxd root@<router-ip>
+```
+
+Inside that router SSH session, run:
 
 ```sh
 mkdir -p /opt/airdock/data && chmod 700 /opt/airdock/data
 cd /opt/airdock/data
-airdock pair-usb
+USBMUXD_SOCKET_ADDRESS=127.0.0.1:27015 airdock pair-usb
 ```
 
-Once `rp-pairing.plist` is saved, unplug the cable. Everything else runs wirelessly.
+Once `rp-pairing.plist` is saved, unplug the cable and close SSH. Everything else runs wirelessly.
 
 ### 3. Sign In and Sideload
 
