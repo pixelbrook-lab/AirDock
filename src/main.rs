@@ -5,6 +5,7 @@
 //!   airdock pair-usb [file]                            通过 USB 创建远程配对文件
 //!   airdock login <apple-id>                           登录并保存 Apple 账号
 //!   airdock apps                                       列出当前团队 App ID 与到期时间
+//!   airdock app-id-quota                               使用有效缓存会话读取 Apple 注册余量
 //!   airdock renew [--phone ip:port] [--dry-run] [--force] [--min-days N]
 //!   airdock profile-remove <uuid> [--phone ip:port]    备份后移除设备上的描述文件
 //!   airdock profile-restore <file> [--phone ip:port]   恢复已备份的描述文件
@@ -18,6 +19,7 @@
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod adi_local;
+mod app_groups;
 mod apple;
 mod backups;
 mod config;
@@ -32,6 +34,7 @@ mod profile;
 mod profile_cleanup;
 mod queue;
 mod registry;
+mod renewal;
 mod scheduler;
 mod web;
 
@@ -42,7 +45,7 @@ use phone::dbg;
 
 const PAIRING_FILE: &str = "rp-pairing.plist";
 
-const USAGE: &str = "usage: airdock <daemon|phone|pair-usb|login|apps|renew|jit-launch|ddi-fetch|\
+const USAGE: &str = "usage: airdock <daemon|phone|pair-usb|login|apps|app-id-quota|renew|jit-launch|ddi-fetch|\
                      profile-remove|profile-restore|profile-cleanup-restore|serve|version> [options]";
 
 /// `profile-remove` 备份移除前描述文件的目录（兼容原目录名）。
@@ -191,11 +194,15 @@ pub async fn cmd_renew_with(
     say("Connecting to the phone...");
     let (found_addr, mut link) = phone::connect_auto_with(addr, PAIRING_FILE, opts, &mut *say).await?;
     let raw_before = link.misagent.copy_all().await.map_err(dbg)?;
-    let profiles:Vec<_> = raw_before.iter().filter_map(|raw|profile::parse(raw)).collect();
+    let profiles: Vec<_> = raw_before.iter()
+        .filter_map(|raw| profile::parse(raw).map(|p| (p, raw.as_slice())))
+        .collect();
+    let current_bytes = profiles.iter().map(|(p, raw)| (p.uuid.as_str(), *raw)).collect();
     let installed = phone::installed_bundle_ids(&mut link).await?;
     let expected_udid=link.hs.properties.get("UniqueDeviceID").and_then(|v|v.as_string()).unwrap_or("").to_string();
     let mine: Vec<&profile::PhoneProfile> = profiles
         .iter()
+        .map(|(p, _)| p)
         .filter(|p| p.team_id.as_deref() == Some(team_id.as_str()))
         .filter(|p| p.bundle_id.as_deref().is_some_and(|id|profile::belongs_to_installed_app(id,&installed)))
         .collect();
@@ -212,23 +219,18 @@ pub async fn cmd_renew_with(
     // scade più tardi, e si rinnova una volta sola (altrimenti ogni giro rifarebbe il rinnovo
     // finché il profilo vecchio non scade).
     let latest = profile::latest_by_bundle(mine);
+    for p in &latest {
+        if let (Some(bundle), Some(days)) = (p.bundle_id.as_deref(), p.days_left()) {
+            if !force && days > min_days && !app_groups::is_hamster_member(bundle, &team_id) {
+                say(&format!("   {bundle}: expires in {days} days, no renewal needed"));
+            }
+        }
+    }
 
     // Si decide cosa rinnovare prima di parlare con Apple: se niente è in scadenza non si
     // accede affatto (meno login, meno rischio che Apple limiti le richieste).
-    let mut due: Vec<(&str, i64, bool)> = Vec::new();
-    for p in latest {
-        let Some(bundle) = p.bundle_id.as_deref() else {
-            say(&format!("   {}: bundle ID cannot be read, skipping", p.name));
-            continue;
-        };
-        let days = p.days_left().unwrap_or(-1);
-        if !force && days > min_days {
-            say(&format!("   {bundle}: expires in {days} days, no renewal needed"));
-            continue;
-        }
-        due.push((bundle, days, p.increased_memory_limit));
-    }
-    if due.is_empty() {
+    let batches = renewal::batches(latest, &team_id, force, min_days);
+    if batches.is_empty() {
         say("Nothing to renew: skipping Apple sign-in.");
         return Ok(());
     }
@@ -241,60 +243,51 @@ pub async fn cmd_renew_with(
     let team = apple::pick_team(&mut sess, Some(&team_id), false).await?;
     let ids = apple::app_ids(&mut sess, &team).await?;
 
-    let mut done = 0;
-    let expected_renewals=due.len();
-    let mut replacements=Vec::new();
-    for (bundle, days, wants_high_mem) in due {
-        if dry_run {
-            if !ids.iter().any(|a| a.identifier == bundle) {
-                say(&format!("   {bundle}: App ID missing on Apple, WOULD REGISTER (dry run)"));
+    for batch in batches {
+        let main_id = batch.main_id;
+        let paired = main_id.is_some();
+        let due = batch.targets(&team_id, force, min_days, &current_bytes)?;
+        let mut replacements = Vec::with_capacity(due.len());
+        for p in due {
+            let bundle = p.bundle_id.as_deref().ok_or("renewal_bundle_missing")?;
+            if dry_run {
+                if !ids.iter().any(|a| a.identifier == bundle) {
+                    say(&format!("   {bundle}: App ID missing on Apple, WOULD REGISTER (dry run)"));
+                } else {
+                    let days = p.days_left().unwrap_or(-1);
+                    say(&format!("   {bundle}: expires in {days} days, WOULD RENEW (dry run)"));
+                }
                 continue;
             }
-            say(&format!("   {bundle}: expires in {days} days, WOULD RENEW (dry run)"));
+            let bytes = prepare_renewal(&mut sess, &team, &ids, p, paired, say).await?;
+            if !paired {
+                say("      reconnecting to the phone for installation...");
+                let mut link = open_phone_with(Some(found_addr), opts, &mut *say).await?;
+                link.misagent.install(bytes.clone()).await.map_err(dbg)?;
+                say("      installed on the phone");
+            }
+            replacements.push(bytes);
+        }
+        if dry_run || replacements.is_empty() {
             continue;
         }
-        let mut re_registered = false;
-        let app = match ids.iter().find(|a| a.identifier == bundle) {
-            Some(app) => app.clone(),
-            None => {
-                say(&format!("   {bundle}: App ID missing on Apple, registering the existing identifier..."));
-                let app = apple::register_renewal_app_id(&mut sess, &team, bundle).await?;
-                if app.identifier != bundle {
-                    return Err("renewal_app_id_mismatch".into());
-                }
-                re_registered = true;
-                app
-            }
-        };
-        if wants_high_mem && re_registered {
-            say(&format!("   {bundle}: restoring INCREASED_MEMORY_LIMIT capability..."));
-            if let Err(e) = apple::enable_increased_memory_limit(&mut sess, &team, &app).await {
-                say(&format!("      warning: failed to restore INCREASED_MEMORY_LIMIT: {e}"));
-            }
-        }
-        say(&format!("   {bundle}: expires in {days} days, downloading a new profile..."));
-        let mut new = apple::download_profile(&mut sess, &team, &app).await?;
-        let mut bytes: Vec<u8> = new.encoded_profile.into();
-        if wants_high_mem && !re_registered && profile::parse(&bytes).is_some_and(|p| !p.increased_memory_limit) {
-            say(&format!("   {bundle}: enabling INCREASED_MEMORY_LIMIT on App ID and redownloading profile..."));
-            if apple::enable_increased_memory_limit(&mut sess, &team, &app).await.is_ok() {
-                new = apple::download_profile(&mut sess, &team, &app).await?;
-                bytes = new.encoded_profile.into();
-            }
-        }
-        say(&format!("      nuovo profilo valido fino al {}", new.date_expire.to_xml_format()));
-        say("      reconnecting to the phone for installation...");
         let mut link = open_phone_with(Some(found_addr), opts, &mut *say).await?;
-        link.misagent.install(bytes.clone()).await.map_err(dbg)?;
-        replacements.push(bytes);
-        say("      installed on the phone");
-        done += 1;
-    }
-
-    if !dry_run && done > 0 {
+        if let Some(main_id) = main_id {
+            // A failed download or authorization check above leaves both old
+            // profiles intact. Verify the physical device before the first write.
+            let actual = link.hs.properties.get("UniqueDeviceID").and_then(|v| v.as_string());
+            if expected_udid.is_empty() || actual != Some(expected_udid.as_str()) {
+                return Err("renewal_device_mismatch".into());
+            }
+            profile_cleanup::plan(&raw_before, &replacements, &team_id, &installed)?;
+            for bytes in &replacements {
+                link.misagent.install(bytes.clone()).await.map_err(dbg)?;
+                say("      installed on the phone");
+            }
+            let actual = link.misagent.copy_all().await.map_err(dbg)?;
+            renewal::verify_installed_pair(main_id, &team_id, &actual, &replacements)?;
+        }
         say("Final check on the phone:");
-        let mut link = open_phone_with(Some(found_addr), opts, &mut *say).await?;
-        if replacements.len()!=expected_renewals {return Err("renewal_verification_failed".into());}
         profile_cleanup::cleanup(&mut link,&raw_before,&replacements,&team_id,&installed,&expected_udid,
             Path::new("profile-backups"),say).await.map_err(|e| {
                 if e=="profile_cleanup_restore_required" || e=="profile_cleanup_failed_restored" {e}
@@ -306,6 +299,61 @@ pub async fn cmd_renew_with(
         }
     }
     Ok(())
+}
+
+async fn prepare_renewal(
+    session: &mut isideload::dev::developer_session::DeveloperSession,
+    team: &isideload::dev::teams::DeveloperTeam,
+    ids: &[isideload::dev::app_ids::AppId],
+    installed: &profile::PhoneProfile,
+    paired: bool,
+    say: &mut (dyn FnMut(&str) + Send),
+) -> Result<Vec<u8>, String> {
+    let bundle = installed.bundle_id.as_deref().ok_or("renewal_bundle_missing")?;
+    let existing = ids.iter().find(|a| a.identifier == bundle);
+    let mut app = match existing {
+        Some(app) => app.clone(),
+        None => {
+            say(&format!("   {bundle}: App ID missing on Apple, registering the existing identifier..."));
+            let app = apple::register_renewal_app_id(session, team, bundle).await?;
+            if app.identifier != bundle {
+                return Err("renewal_app_id_mismatch".into());
+            }
+            app
+        }
+    };
+    if installed.increased_memory_limit && existing.is_none() {
+        say(&format!("   {bundle}: restoring INCREASED_MEMORY_LIMIT capability..."));
+        if let Err(e) = apple::enable_increased_memory_limit(session, team, &app).await {
+            say(&format!("      warning: failed to restore INCREASED_MEMORY_LIMIT: {e}"));
+        }
+    }
+    let days = installed.days_left().unwrap_or(-1);
+    say(&format!("   {bundle}: expires in {days} days, downloading a new profile..."));
+    let mut new = if paired {
+        app_groups::member_profile(session, team, &mut app).await?
+    } else {
+        apple::download_profile(session, team, &app).await?
+    };
+    let mut bytes: Vec<u8> = new.encoded_profile.into();
+    if installed.increased_memory_limit && existing.is_some() &&
+        profile::parse(&bytes).is_some_and(|p| !p.increased_memory_limit) {
+        say(&format!("   {bundle}: enabling INCREASED_MEMORY_LIMIT on App ID and redownloading profile..."));
+        if apple::enable_increased_memory_limit(session, team, &app).await.is_ok() {
+            new = apple::download_profile(session, team, &app).await?;
+            bytes = new.encoded_profile.into();
+        }
+    }
+    if paired {
+        app_groups::validate_profile(&bytes, bundle, &team.team_id)?;
+        let expiry = profile::parse(&bytes).and_then(|p| p.expires).map(std::time::SystemTime::from);
+        let previous = installed.expires.map(std::time::SystemTime::from);
+        if !expiry.zip(previous).is_some_and(|(new, old)| new > old) {
+            return Err("hamster_renewal_expiry_not_extended".into());
+        }
+    }
+    say(&format!("      nuovo profilo valido fino al {}", new.date_expire.to_xml_format()));
+    Ok(bytes)
 }
 
 /// Toglie dal telefono il profilo con questo UUID, dopo averne salvato e riletto una copia in
@@ -418,6 +466,11 @@ async fn async_main() -> Result<(), String> {
         }
         "login" => cmd_login(args.first().cloned()).await,
         "apps" => cmd_apps().await,
+        "app-id-quota" => {
+            let available = apple::cached_app_id_quota(Path::new(".")).await?;
+            println!("availableQuantity={available}");
+            Ok(())
+        }
         "renew" => {
             let min_days = opt("--min-days")
                 .map(|v| v.parse::<i64>().map_err(|e| format!("--min-days non valido: {e}")))

@@ -196,18 +196,57 @@ fn save_developer_session(dir: &Path, apple_id: &str, session: &DeveloperSession
     std::fs::rename(temporary, path).map_err(dbg)
 }
 
-async fn saved_developer_session(dir: &Path, apple_id: &str) -> Option<DeveloperSession> {
+/// Restore an already provisioned identity in memory. Checking an account must
+/// never create a new identity, rewrite state on disk, or fall back to login.
+fn cached_anisette_provider(
+    raw: &[u8],
+    url: Option<&str>,
+) -> Option<RemoteV3AnisetteProvider> {
+    use isideload::anisette::remote_v3::DEFAULT_ANISETTE_V3_URL;
+    use isideload::util::storage::InMemoryStorage;
+
+    let value: plist::Value = plist::from_bytes(raw).ok()?;
+    let state = value.as_dictionary()?;
+    let identifier = state.get("keychain_identifier")?.as_data()?;
+    if identifier.len() != 16 || state.get("adi_pb")?.as_data()?.is_empty() {
+        return None;
+    }
+    let mut provider = RemoteV3AnisetteProvider::new(
+        url.unwrap_or(DEFAULT_ANISETTE_V3_URL),
+        Box::new(InMemoryStorage::new()),
+        "2".to_string(),
+    ).ok()?;
+    provider.state = Some(plist::from_bytes(raw).ok()?);
+    Some(provider)
+}
+
+enum CachedSessionUse { Renewal, ReadOnlyQuota }
+
+async fn restore_developer_session(dir: &Path, apple_id: &str, usage: CachedSessionUse) -> Option<DeveloperSession> {
     use isideload::{anisette::AnisetteDataGenerator, auth::{apple_account::AppToken, grandslam::GrandSlam}};
     let raw = std::fs::read(state_dir(dir).join("developer-session.json")).ok()?;
     let saved: SavedDeveloperSession = serde_json::from_slice(&raw).ok()?;
-    let machine = machine_identity(dir)?;
     let url = anisette_url(crate::env::var("ANISETTE_URL").as_deref()).ok()?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let machine = machine_identity(dir)?;
     if !session_usable(&saved, apple_id, &machine, &url, now) { return None; }
-    let generator = AnisetteDataGenerator::new(Arc::new(tokio::sync::RwLock::new(anisette_provider(dir).ok()?)));
+    let provider = match usage {
+        CachedSessionUse::Renewal => anisette_provider(dir).ok()?,
+        CachedSessionUse::ReadOnlyQuota => {
+            let raw = std::fs::read(state_dir(dir).join("anisette_state")).ok()?;
+            let provider = cached_anisette_provider(&raw, url.as_deref())?;
+            if provider.state.as_ref()?.keychain_identifier.as_slice() != machine { return None; }
+            provider
+        }
+    };
+    let generator = AnisetteDataGenerator::new(Arc::new(tokio::sync::RwLock::new(provider)));
     let info = generator.get_client_info().await.ok()?;
     let client = Arc::new(GrandSlam::new(info, false, None).await.ok()?);
-    let mut session = DeveloperSession::new(AppToken { token: saved.token, duration: saved.duration, expiry: saved.expiry }, saved.adsid, client, generator);
+    Some(DeveloperSession::new(AppToken { token: saved.token, duration: saved.duration, expiry: saved.expiry }, saved.adsid, client, generator))
+}
+
+async fn saved_developer_session(dir: &Path, apple_id: &str) -> Option<DeveloperSession> {
+    let mut session = restore_developer_session(dir, apple_id, CachedSessionUse::Renewal).await?;
     // A revoked server session must not be mistaken for a valid cached login.
     session.list_teams().await.ok()?;
     Some(session)
@@ -405,6 +444,41 @@ mod session_persistence_tests {
         assert!(!session_usable(&s,&s.apple_id,&[8;16],&s.provider_url,1_900_000_000));
         assert!(!session_usable(&s,&s.apple_id,&s.machine,&Some("https://remote.invalid".into()),1_900_000_000));
     }
+
+    #[test]
+    fn quota_requires_a_provisioned_identity_and_a_reported_nonnegative_count() {
+        use isideload::anisette::AnisetteProvider;
+        // The CLI selects this provider at startup before creating its HTTP client.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut state = plist::Dictionary::new();
+        state.insert("keychain_identifier".into(), plist::Value::Data(vec![7; 16]));
+        let xml = |state: &plist::Dictionary| {
+            let mut out = Vec::new();
+            plist::to_writer_xml(&mut out, state).unwrap();
+            out
+        };
+        assert!(cached_anisette_provider(&xml(&state), None).is_none());
+        state.insert("adi_pb".into(), plist::Value::Data(vec![1, 2, 3]));
+        let provider = cached_anisette_provider(&xml(&state), None).unwrap();
+        assert!(!provider.needs_provisioning().unwrap());
+        state.insert("keychain_identifier".into(), plist::Value::Data(vec![7; 8]));
+        assert!(cached_anisette_provider(&xml(&state), None).is_none());
+        assert_eq!(available_id_count(Some(0)), Ok(0));
+        assert_eq!(available_id_count(Some(4)), Ok(4));
+        assert!(available_id_count(None).is_err());
+        assert!(available_id_count(Some(-1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn quota_with_no_session_returns_without_creating_state() {
+        let dir = std::env::temp_dir().join(format!("airdock-quota-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(ACCOUNT_FILE), br#"{"apple_id":"demo@example.invalid","team_id":"DEMO"}"#).unwrap();
+        assert_eq!(cached_app_id_quota(&dir).await.unwrap_err(), "cached_session_unavailable");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(dir.join(ACCOUNT_FILE)).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 }
 
 /// Sceglie il team: quello indicato, l'unico disponibile, o (in interattivo) chiede.
@@ -454,6 +528,31 @@ pub async fn app_ids(
         .await
         .map(|r| r.app_ids)
         .map_err(|e| safe_apple_error(&e))
+}
+
+fn available_id_count(quantity: Option<i64>) -> Result<u64, String> {
+    quantity.and_then(|n| u64::try_from(n).ok())
+        .ok_or_else(|| "app_id_quota_not_reported".to_string())
+}
+
+/// List only. Apple can omit the count; installed apps are not a substitute.
+pub async fn cached_app_id_quota(dir: &Path) -> Result<u64, String> {
+    #[derive(Deserialize)]
+    struct AccountSelection {
+        apple_id: String,
+        team_id: Option<String>,
+    }
+    let file = std::fs::File::open(dir.join(ACCOUNT_FILE)).map_err(|_| "cached_account_unavailable")?;
+    let account: AccountSelection = serde_json::from_reader(file).map_err(|_| "cached_account_unavailable")?;
+    let team_id = account.team_id.as_deref().ok_or("cached_team_unavailable")?;
+    let mut session = restore_developer_session(dir, &account.apple_id, CachedSessionUse::ReadOnlyQuota).await
+        .ok_or("cached_session_unavailable")?;
+    let teams = session.list_teams().await.map_err(|e| safe_apple_error(&e))?;
+    let team = teams.into_iter().find(|team| team.team_id == team_id)
+        .ok_or("cached_team_unavailable")?;
+    let result = session.list_app_ids(&team, DeveloperDeviceType::Ios).await
+        .map_err(|e| safe_apple_error(&e))?;
+    available_id_count(result.available_quantity)
 }
 
 fn renewal_app_name(bundle: &str) -> String {

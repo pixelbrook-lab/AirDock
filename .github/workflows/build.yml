@@ -33,13 +33,13 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/airdock
           python3 packaging/build_ipk.py \
             --binary target/x86_64-unknown-linux-musl/release/airdock \
-            --version 0.4.0-1 \
+            --version 0.4.3-1 \
             --arch x86_64 \
-            --out release/luci-app-airdock_0.4.0-1_x86_64.ipk
+            --out release/luci-app-airdock_0.4.3-1_x86_64.ipk
       - uses: actions/upload-artifact@v4
         with:
           name: luci-app-airdock-x86_64
           path: |
             target/x86_64-unknown-linux-musl/release/airdock
-            release/luci-app-airdock_0.4.0-1_x86_64.ipk
+            release/luci-app-airdock_0.4.3-1_x86_64.ipk
           retention-days: 7

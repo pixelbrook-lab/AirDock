@@ -14,6 +14,12 @@ Your PC or Mac does not need to stay on. Once paired, the router handles renewal
 - **Remote JIT without burning an app slot**: Works on iOS / iPadOS 17 through 27, including iOS 26.4+ / 27 Cryptex DDI mounting and TXM `brk #0xf00d` region preparation. Detaches cleanly as soon as JIT is ready—no local loopback VPN or extra debugger app needed on the iPad.
 - **Flexible Anisette backends**: Works out of the box with a public Anisette v3 server, or you can point it to your own Docker `anisette-v3-server`, or build an optional local KVM runtime (`/opt/akadi-vm`) on the router itself.
 
+## Hamster keyboard and App ID quota
+
+Starting with 0.4.3, AirDock can associate the adapted Hamster app and its keyboard with one App Group. It checks both signatures before installation and both provisioning profiles during renewal. Both targets must declare the same `HamsterAppGroupIdentifier` in Info.plist.
+
+Run `airdock app-id-quota` from the directory containing the AirDock account to query the remaining registrations reported by Apple using an existing session. The command reports an error if the session has expired or Apple omits the count.
+
 ## Requirements
 
 - An x86_64 OpenWrt or iStoreOS router (4 GB+ free storage recommended if you plan to install 1–2 GB IPAs).

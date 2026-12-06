@@ -14,6 +14,12 @@ AirDock 是一个跑在 OpenWrt / iStoreOS 软路由上的轻量工具，用来�
 - **远程开 JIT，省下一个免费槽位**：支持 iOS / iPadOS 17 到 27（含 iOS 26.4+ / 27 的 Cryptex 开发者镜像与 TXM `brk #0xf00d` 断点握手）。开完即自动断开调试器，iPad 上不用常驻回环 VPN，也不用额外装调试 App 去占免费账号仅有的 3 个应用名额。
 - **签发方式可选，不强绑第三方服务器**：默认可以直接用公共 Anisette 服务；如果你不想受公共服务限流影响，可以接家里 Docker 自建的 `anisette-v3-server`，也可以按文档自己配软路由本地的小虚拟机底座（`/opt/akadi-vm`）。
 
+## 仓输入法键盘与 App ID 余量
+
+从 0.4.3 起，AirDock 支持为适配版 Hamster 的主应用和键盘关联同一个 App Group。安装前会核对两个签名，续签时会核对两份描述文件。适配版需要在两个目标的 Info.plist 中声明相同的 `HamsterAppGroupIdentifier`。
+
+在保存 AirDock 账户的工作目录运行 `airdock app-id-quota`，可用现有登录会话查询 Apple 返回的 App ID 注册余量。会话失效或 Apple 未返回余量时，命令会提示无法查询。
+
 ## 硬件与系统要求
 
 - 一台 x86_64 架构的 OpenWrt / iStoreOS 软路由（如果准备装 1–2 GB 的大 IPA，建议剩余磁盘空间在 4 GB 以上）。

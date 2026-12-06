@@ -1,6 +1,6 @@
 [package]
 name = "airdock"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 description = "Lightweight single-binary iOS sideloading, wireless auto-renewal, and remote TXM JIT manager for OpenWrt / iStoreOS routers"
 license = "MIT"

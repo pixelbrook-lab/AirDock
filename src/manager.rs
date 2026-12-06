@@ -8,7 +8,7 @@ use isideload::{
 };
 use apple_codesign::{UnifiedSigner, SettingsScope};
 use serde_json::{json, Value};
-use crate::{apple, phone, PAIRING_FILE};
+use crate::{app_groups, apple, phone, PAIRING_FILE};
 
 fn event(v: Value) {
     use std::io::Write;
@@ -25,6 +25,7 @@ pub fn report_result(result: Result<(),String>) -> Result<(),String> {
             "certificate_unavailable_no_revocation","invalid_bundle","app_id_registration_failed",
             "app_id_quota_exceeded","app_id_unavailable","app_id_invalid","app_id_name_invalid",
             "profile_download_failed","code_signing_failed","device_installation_failed","installed_app_not_found",
+            "app_group_configuration_invalid","app_group_authorization_failed","app_group_profile_mismatch","app_group_signature_mismatch",
             "profile_cleanup_precheck_failed","profile_cleanup_failed_restored","profile_cleanup_restore_required"];
         let code=if codes.contains(&error.as_str()) {error.as_str()} else {"operation_failed"};
         event(json!({"event":"error","code":code,"apple_code":apple::failure_code(error)}));
@@ -180,66 +181,85 @@ fn profile_has_increased_memory_limit(data: &[u8]) -> bool {
 }
 
 /// 流式扫描 Mach-O `LC_CODE_SIGNATURE` 中的嵌入 XML Entitlements（零大文件读入内存）。
-fn macho_has_increased_memory_limit(path: &Path) -> bool {
-    use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
+pub(crate) fn macho_has_entitlements(
+    path: &Path,
+    all_arm64: bool,
+    matches: impl Fn(u32, &plist::Value) -> bool,
+) -> bool {
+    use std::io::Read;
+    const CPU_ARM64: u32 = 0x0100_000c;
+    let Ok(mut file) = std::fs::File::open(path) else { return false };
+    let Ok(metadata) = file.metadata() else { return false };
+    let size = metadata.len();
+    let mut header = [0u8; 8];
+    if file.read_exact(&mut header).is_err() { return false; }
+    let magic = u32::from_be_bytes(header[..4].try_into().unwrap());
+    if !matches!(magic, 0xcafe_babe | 0xcafe_babf | 0xbeba_feca | 0xbfba_feca) {
+        return slice_has_entitlements(&mut file, 0, size, None, &matches);
+    }
+    let wide = matches!(magic, 0xcafe_babf | 0xbfba_feca);
+    let swapped = matches!(magic, 0xbeba_feca | 0xbfba_feca);
+    let word = |bytes: &[u8]| {
+        let bytes = bytes.try_into().unwrap();
+        if swapped { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) }
     };
-    let mut head = [0u8; 32];
-    if f.read_exact(&mut head).is_err() {
-        return false;
-    }
-    let mut slice_off: u64 = 0;
-    if head[0..4] == [0xca, 0xfe, 0xba, 0xbe] || head[0..4] == [0xca, 0xfe, 0xba, 0xbf] {
-        let is_64 = head[3] == 0xbf;
-        let n = u32::from_be_bytes([head[4], head[5], head[6], head[7]]) as usize;
-        if n == 0 || n > 32 {
-            return false;
-        }
-        let stride = if is_64 { 32 } else { 20 };
-        let mut table = vec![0u8; stride * n];
-        if f.seek(SeekFrom::Start(8)).is_err() || f.read_exact(&mut table).is_err() {
-            return false;
-        }
-        let mut first_off = None;
-        let mut arm64_off = None;
-        for i in 0..n {
-            let off = i * stride;
-            let cpu = u32::from_be_bytes(table[off..off + 4].try_into().unwrap());
-            let so = if is_64 {
-                u64::from_be_bytes(table[off + 8..off + 16].try_into().unwrap())
-            } else {
-                u32::from_be_bytes(table[off + 8..off + 12].try_into().unwrap()) as u64
-            };
-            if first_off.is_none() {
-                first_off = Some(so);
-            }
-            if cpu == 0x0100_000c {
-                arm64_off = Some(so);
-                break;
-            }
-        }
-        slice_off = match arm64_off.or(first_off) {
-            Some(o) => o,
-            None => return false,
+    let dword = |bytes: &[u8]| {
+        let bytes = bytes.try_into().unwrap();
+        if swapped { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) }
+    };
+    let count = word(&header[4..]) as usize;
+    if count == 0 || count > 32 { return false; }
+    let stride = if wide { 32 } else { 20 };
+    let mut table = vec![0u8; stride * count];
+    if file.read_exact(&mut table).is_err() { return false; }
+    let mut slices = Vec::with_capacity(count);
+    for arch in table.chunks_exact(stride) {
+        let cpu = word(&arch[..4]);
+        let (offset, len) = if wide {
+            (dword(&arch[8..16]), dword(&arch[16..24]))
+        } else {
+            (u64::from(word(&arch[8..12])), u64::from(word(&arch[12..16])))
         };
-        if f.seek(SeekFrom::Start(slice_off)).is_err() || f.read_exact(&mut head).is_err() {
+        if offset < (8 + table.len()) as u64 || len < 32 ||
+            offset.checked_add(len).is_none_or(|end| end > size) {
             return false;
         }
+        slices.push((cpu, offset, len));
     }
-    if head[0..4] != [0xcf, 0xfa, 0xed, 0xfe] {
-        return false;
+    let mut arm64 = slices.iter().copied().filter(|(cpu, _, _)| *cpu == CPU_ARM64);
+    if all_arm64 {
+        let mut selected = arm64.peekable();
+        return selected.peek().is_some() && selected.all(|(cpu, offset, len)|
+            slice_has_entitlements(&mut file, offset, len, Some(cpu), &matches));
     }
+    // Keep the existing large-app capability probe's preferred architecture.
+    let (cpu, offset, len) = arm64.next().unwrap_or(slices[0]);
+    slice_has_entitlements(&mut file, offset, len, Some(cpu), &matches)
+}
+
+fn slice_has_entitlements(
+    f: &mut std::fs::File,
+    slice_off: u64,
+    slice_size: u64,
+    expected_cpu: Option<u32>,
+    matches: &impl Fn(u32, &plist::Value) -> bool,
+) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut head = [0u8; 32];
+    if f.seek(SeekFrom::Start(slice_off)).is_err() || f.read_exact(&mut head).is_err() ||
+        head[0..4] != [0xcf, 0xfa, 0xed, 0xfe] { return false; }
+    let cpu = u32::from_le_bytes(head[4..8].try_into().unwrap());
+    if expected_cpu.is_some_and(|expected| expected != cpu) { return false; }
     let ncmds = u32::from_le_bytes(head[16..20].try_into().unwrap());
     let sizeofcmds = u32::from_le_bytes(head[20..24].try_into().unwrap()) as usize;
-    if ncmds > 4096 || sizeofcmds > 4 * 1024 * 1024 {
+    if ncmds > 4096 || sizeofcmds > 4 * 1024 * 1024 || 32 + sizeofcmds as u64 > slice_size {
         return false;
     }
     let mut cmds = vec![0u8; sizeofcmds];
     if f.read_exact(&mut cmds).is_err() {
         return false;
     }
-    let mut sig_off: Option<u64> = None;
+    let mut sig_range = None;
     let mut off = 0usize;
     for _ in 0..ncmds {
         if off + 8 > cmds.len() {
@@ -252,12 +272,14 @@ fn macho_has_increased_memory_limit(path: &Path) -> bool {
         }
         if cmd == 0x1d && cmdsize >= 16 {
             let dataoff = u32::from_le_bytes(cmds[off + 8..off + 12].try_into().unwrap()) as u64;
-            sig_off = Some(slice_off.saturating_add(dataoff));
+            let len = u64::from(u32::from_le_bytes(cmds[off + 12..off + 16].try_into().unwrap()));
+            if len < 12 || dataoff + len > slice_size { return false; }
+            sig_range = Some((slice_off + dataoff, len));
             break;
         }
         off += cmdsize;
     }
-    let Some(sb_base) = sig_off else {
+    let Some((sb_base, sig_size)) = sig_range else {
         return false;
     };
     let mut sb_hdr = [0u8; 12];
@@ -266,7 +288,9 @@ fn macho_has_increased_memory_limit(path: &Path) -> bool {
     }
     let sb_magic = u32::from_be_bytes(sb_hdr[0..4].try_into().unwrap());
     let sb_count = u32::from_be_bytes(sb_hdr[8..12].try_into().unwrap()) as usize;
-    if sb_magic != 0xfade_0cc0 || sb_count == 0 || sb_count > 128 {
+    let sb_len = u64::from(u32::from_be_bytes(sb_hdr[4..8].try_into().unwrap()));
+    if sb_magic != 0xfade_0cc0 || sb_count == 0 || sb_count > 128 ||
+        sb_len > sig_size || 12 + 8 * sb_count as u64 > sb_len {
         return false;
     }
     let mut idx_buf = vec![0u8; sb_count * 8];
@@ -274,7 +298,11 @@ fn macho_has_increased_memory_limit(path: &Path) -> bool {
         return false;
     }
     for i in 0..sb_count {
+        if u32::from_be_bytes(idx_buf[i * 8..i * 8 + 4].try_into().unwrap()) != 5 {
+            continue;
+        }
         let blob_off = u32::from_be_bytes(idx_buf[i * 8 + 4..i * 8 + 8].try_into().unwrap()) as u64;
+        if blob_off + 8 > sb_len { return false; }
         let mut sub_hdr = [0u8; 8];
         if f.seek(SeekFrom::Start(sb_base.saturating_add(blob_off))).is_err()
             || f.read_exact(&mut sub_hdr).is_err()
@@ -283,11 +311,11 @@ fn macho_has_increased_memory_limit(path: &Path) -> bool {
         }
         let sub_magic = u32::from_be_bytes(sub_hdr[0..4].try_into().unwrap());
         let sub_len = u32::from_be_bytes(sub_hdr[4..8].try_into().unwrap()) as usize;
-        if sub_magic == 0xfade_7171 && sub_len > 8 && sub_len <= 1024 * 1024 {
+        if sub_magic == 0xfade_7171 && sub_len > 8 && sub_len <= 1024 * 1024 && blob_off + sub_len as u64 <= sb_len {
             let mut xml = vec![0u8; sub_len - 8];
             if f.read_exact(&mut xml).is_ok() {
                 if let Ok(v) = plist::Value::from_reader_xml(xml.as_slice()) {
-                    if plist_has_increased_memory(&v) {
+                    if matches(cpu, &v) {
                         return true;
                     }
                 }
@@ -311,7 +339,7 @@ pub fn bundle_needs_increased_memory_limit(bundle_dir: &Path) -> bool {
                 .and_then(plist::Value::as_string)
                 .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\'))
             {
-                if macho_has_increased_memory_limit(&bundle_dir.join(exec)) {
+                if macho_has_entitlements(&bundle_dir.join(exec), false, |_, value| plist_has_increased_memory(value)) {
                     return true;
                 }
             }
@@ -342,9 +370,7 @@ pub fn bundle_needs_increased_memory_limit(bundle_dir: &Path) -> bool {
 }
 
 fn profile_entitlements(data: &[u8]) -> Result<String,String> {
-    let start=data.windows(6).position(|w|w==b"<plist").ok_or("invalid provisioning profile")?;
-    let end=data.windows(8).rposition(|w|w==b"</plist>").ok_or("invalid provisioning profile")?+8;
-    let v=plist::Value::from_reader_xml(&data[start..end]).map_err(phone::dbg)?;
+    let v=app_groups::profile_plist(data)?;
     let e=v.as_dictionary().and_then(|d|d.get("Entitlements")).ok_or("missing entitlements")?;
     let mut out=Vec::new(); e.to_writer_xml(&mut out).map_err(phone::dbg)?;
     String::from_utf8(out).map_err(phone::dbg)
@@ -402,6 +428,8 @@ pub async fn install_bundle_inproc(
             return Err("account_verification_needed".into());
         }
     }
+    let mut app = Application::new(bundle.clone()).map_err(|_| "invalid_bundle".to_string())?;
+    let wants_shared_group = app_groups::prepare_bundle(&mut app.bundle, &team.team_id)?;
     let name = registration_name(&prop(&l, "DeviceName"), &prop(&l, "ProductType"));
     session
         .ensure_device_registered(&team, &name, &udid, None)
@@ -438,13 +466,17 @@ pub async fn install_bundle_inproc(
     )
     .await
     .map_err(|_| "certificate_unavailable_no_revocation".to_string())?;
-    let mut app = Application::new(bundle.clone()).map_err(|_| "invalid_bundle".to_string())?;
     let mut id = app.main_bundle_id().map_err(phone::dbg)?;
     let candidate = scoped_bundle_id(&id, &team.team_id);
     let original_installed = app_info(&mut l, &id).await?.is_some();
-    if !original_installed && app_info(&mut l, &candidate).await?.is_some() {
+    // Use the team-scoped pair from the outset for new Hamster installs, so a
+    // collision on the extension cannot strand a third registration.
+    let use_candidate = !original_installed && (wants_shared_group || app_info(&mut l, &candidate).await?.is_some());
+    if use_candidate {
         app.update_bundle_id(&id, &candidate).map_err(phone::dbg)?;
         id = candidate.clone();
+    }
+    if wants_shared_group || use_candidate {
         app.bundle.write_info().map_err(phone::dbg)?;
         for extension in app.bundle.app_extensions() {
             extension.write_info().map_err(phone::dbg)?;
@@ -455,7 +487,7 @@ pub async fn install_bundle_inproc(
     drop(l);
     on_event(json!({"event": "stage", "stage": "signing", "team": team.team_id, "bundle_id": id}));
     // Preserve bundle identifiers so updates do not silently create another app.
-    let ids = match app.register_app_ids(&mut session, &team).await {
+    let mut ids = match app.register_app_ids(&mut session, &team).await {
         Ok(ids) => ids,
         Err(error) => {
             let code = error.iter_reports().find_map(|node| {
@@ -497,11 +529,19 @@ pub async fn install_bundle_inproc(
             }
         }
     };
+    if wants_shared_group {
+        let extension_id = app.bundle.app_extensions()[0].bundle_identifier().ok_or("app_group_configuration_invalid")?;
+        for member in [id.as_str(), extension_id] {
+            if !ids.iter().any(|app_id| app_id.identifier == member) {
+                return Err("app_group_configuration_invalid".into());
+            }
+        }
+    }
     let bundles = app.bundle.collect_bundles_sorted();
     for b in &bundles {
         let mut settings = sign::signing_settings(&cert).map_err(phone::dbg)?;
         if let Some(bid) = b.bundle_identifier() {
-            if let Some(appid) = ids.iter().find(|a| a.identifier == bid) {
+            if let Some(appid) = ids.iter_mut().find(|a| a.identifier == bid) {
                 use isideload::dev::app_ids::AppIdsApi;
                 let wants_high_mem = bundle_needs_increased_memory_limit(&b.bundle_dir);
                 if wants_high_mem {
@@ -524,7 +564,9 @@ pub async fn install_bundle_inproc(
                         }
                     }
                 }
-                let profile = session
+                let profile = if wants_shared_group && app_groups::is_hamster_member(bid, &team.team_id) {
+                    app_groups::member_profile(&mut session, &team, appid).await?
+                } else { session
                     .download_team_provisioning_profile(&team, appid, None)
                     .await
                     .map_err(|e| {
@@ -541,7 +583,7 @@ pub async fn install_bundle_inproc(
                             let _ = writeln!(f, "{e:?}");
                         }
                         "profile_download_failed".to_string()
-                    })?;
+                    })? };
                 let profile_bytes: &[u8] = profile.encoded_profile.as_ref();
                 if wants_high_mem {
                     on_event(json!({
@@ -559,7 +601,11 @@ pub async fn install_bundle_inproc(
                 settings
                     .set_entitlements_xml(
                         SettingsScope::Main,
-                        profile_entitlements(profile.encoded_profile.as_ref())?,
+                        if wants_shared_group && app_groups::is_hamster_member(bid, &team.team_id) {
+                            app_groups::signing_entitlements(profile_bytes, bid, &team.team_id)?
+                        } else {
+                            profile_entitlements(profile_bytes)?
+                        },
                     )
                     .map_err(phone::dbg)?;
             }
@@ -567,6 +613,10 @@ pub async fn install_bundle_inproc(
         UnifiedSigner::new(settings)
             .sign_path_in_place(&b.bundle_dir)
             .map_err(|_| "code_signing_failed".to_string())?;
+    }
+    if wants_shared_group {
+        app_groups::verify_signed_bundle(&app.bundle, &team.team_id)?;
+        app_groups::verify_signed_bundle(&app.bundle.app_extensions()[0], &team.team_id)?;
     }
     on_event(json!({"event": "stage", "stage": "installing"}));
     let mut l = link_with(addr, opts).await?;
