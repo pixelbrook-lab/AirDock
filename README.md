@@ -1,59 +1,71 @@
 # AirDock
 
-轻量级、纯 Rust 静态单二进制的 OpenWrt / iStoreOS 软路由 iOS 侧载与开发者中枢：支持无线本地签发（含 1–2 GB 大体积 IPA 与免费账号大内存权限）、无人值守自动续签、旧描述文件安全清理与回滚，以及面向 iOS 17–27（含 TXM）的远程无线 JIT 激活。
+[简体中文](README.md) | [English](README.en.md)
 
-## 核心设计目标
+AirDock 是一个跑在 OpenWrt / iStoreOS 软路由上的轻量工具，用来给 iPhone 和 iPad 无线安装 IPA、在 7 天到期前自动续签，以及远程给模拟器或需要 JIT 的应用开启 JIT。
 
-- **极致轻量单二进制**：编译为 `x86_64-unknown-linux-musl` 静态可执行文件，无 glibc `.so` 包装、无 `mdns-sd` 内存泄漏、常驻低内存。
-- **零侵入本地运行**：复用局域网与 WireGuard 隧道直连 iOS Remote Pairing（RSD），无需在 iOS 设备上长期开启回环 VPN 或额外安装调试 App 占槽位。
-- **全链路大 IPA 签发**：流式二进制分片上传、NVMe 分阶段解压校验、无进展心跳超时与 `INCREASED_MEMORY_LIMIT` 自动启用。
-- **原生远程 TXM JIT**：基于 `idevice` 实现 iOS 26.4+ / 27 Cryptex DDI 按需挂载与纯 Rust `brk #0xf00d` 断点握手，握手完成即 `detach`。
+平时电脑可以一直关机。只要设备连着家里 Wi-Fi，或者出门在外连着回家的 WireGuard，软路由就会在后台自动续签；点一下页面按钮或 iPad 桌面快捷指令，也能直接远程拉起应用并开好 JIT。
 
-## 演进路线
+## 它解决什么问题
 
-- **阶段 0**：独立建仓、合并实机修复（App ID 缺失自动重注册 / 证书按公钥指纹匹配）、彻底移除 `mdns-sd` 与 `--altserver`。
-- **阶段 1**：将调度、设备发现、Web UI 与本地 ADI 代理收编为单一静态 musl 二进制 + 极简 LuCI 壳。
-- **阶段 2**：打通 `uhttpd` 同源流式上传、1–2 GB 大 IPA 全链路与 `INCREASED_MEMORY_LIMIT` 自动开启。
-- **阶段 3**：集成 Cryptex / Personalized DDI 挂载与纯 Rust TXM `brk #0xf00d` 远程 JIT 引擎。
+- **自动续签，不用插线也不用开电脑**：免费 Apple ID 侧载的应用每 7 天会过期。AirDock 监听设备上线并在到期前自动重新签发描述文件，同时安全清理设备上堆积的旧描述文件。
+- **单文件运行，省内存**：编译为单个静态 Linux 程序（约 10.7 MB，不需要 Python，也不带额外的动态库），常驻软路由只占约 12 MB 内存，移除了容易泄漏内存的 mDNS 广播模块。
+- **能稳定装 1–2 GB 的大包**：通过软路由 `uhttpd` 同源流式直传（4 MB 分片），不用把大文件塞进内存，也不会触发浏览器的跨域拦截。安装时会自动检测应用是否需要大内存权限（`com.apple.developer.kernel.increased-memory-limit`），免费账号也能自动补开。
+- **远程开 JIT，省下一个免费槽位**：支持 iOS / iPadOS 17 到 27（含 iOS 26.4+ / 27 的 Cryptex 开发者镜像与 TXM `brk #0xf00d` 断点握手）。开完即自动断开调试器，iPad 上不用常驻回环 VPN，也不用额外装调试 App 去占免费账号仅有的 3 个应用名额。
+- **签发方式可选，不强绑第三方服务器**：默认可以直接用公共 Anisette 服务；如果你不想受公共服务限流影响，可以接家里 Docker 自建的 `anisette-v3-server`，也可以按文档自己配软路由本地的小虚拟机底座（`/opt/akadi-vm`）。
 
-## 快速使用（OpenWrt / iStoreOS x86_64）
+## 硬件与系统要求
 
-完整全新软路由部署步骤与三种 Anisette 认证后端（默认公共 / 自建 Docker `anisette-v3-server` / 进阶本地 KVM ADI `/opt/akadi-vm` 协议与目录契约）请查看 **[部署与本地 ADI 配置指南（docs/DEPLOYMENT.md）](docs/DEPLOYMENT.md)**。
+- 一台 x86_64 架构的 OpenWrt / iStoreOS 软路由（如果准备装 1–2 GB 的大 IPA，建议剩余磁盘空间在 4 GB 以上）。
+- 一台 iPhone 或 iPad（iOS / iPadOS 17 及以上，开启了“开发者模式”，首次需要用数据线配对一次）。
+
+## 4 步开始使用
+
+详细的图文步骤、常见问题以及本地签发底座的从零搭建教程，请直接看 **[新手部署与本地配置指南（docs/DEPLOYMENT.md）](docs/DEPLOYMENT.md)**。
+
+### 1. 安装 IPK
+
+到 [Releases](https://github.com/pixelbrook-lab/AirDock/releases) 下载 `luci-app-airdock_<版本>_x86_64.ipk`，传到软路由后安装：
 
 ```sh
-# 1. 安装独立单二进制 IPK（零 Python 依赖，零 glibc .so，全新软路由自动初始化 0600 凭据与 uhttpd 同源流式反代）
 opkg install ./luci-app-airdock_0.4.0-1_x86_64.ipk
-
-# 2. 首次 USB 无线配对（仅需一次）
-mkdir -p /opt/airdock/data && cd /opt/airdock/data && airdock pair-usb
-
-# 3. 拉取 iOS 26.4+ / 27 Cryptex 开发者镜像（约 17.2 MiB，也可在 Web 界面一键拉取）
-airdock ddi-fetch --ddi-dir /opt/airdock/data/ddi
-
-# 4. 命令行直接触发远程 TXM JIT（或通过 Web / iPad 快捷指令 POST /api/jit/launch）
-airdock jit-launch <bundle-id>
 ```
 
-### iPad 快捷指令一键无感开 JIT
+装完后，安装脚本会自动生成一个随机管理密码（存放在 `/etc/airdock/credentials.json`，仅限本机 LuCI 代理访问），并自动配好 `uhttpd` 的大文件上传路径。
 
-1. 在 AirDock 页面展开 **远程 JIT 与 iPad 快捷指令**，点击 **生成 / 重置快捷指令令牌**；
-2. 在 iPad **快捷指令** 中新建指令并添加 **获取 URL 内容**：
-   - URL：`http://<软路由IP>:8787/api/jit/launch`
-   - 方法：`POST`
-   - 请求头：`X-Jit-Token: <你的令牌>`、`Content-Type: application/json`
-   - 请求体（JSON）：`{"bundle_id": "<应用 Bundle ID>"}`
-3. 添加到 iPad 主屏幕即可点击图标直接唤醒应用并完成远程 TXM JIT 握手与分离（仅允许家中局域网或 WireGuard 来源 IP）。
+### 2. 插一次数据线完成配对
 
-## 合规与发行边界
+苹果规定无线连接前必须插线信任一次。把 iPhone / iPad 插到软路由的 USB 口，解锁并点“信任”，在软路由 SSH 里运行：
 
-- 本仓库源码采用 **MIT** 许可证公开发布。
-- 任何涉及第三方专有组件或独立虚拟机运行时（例如用户自行在本机部署的本地 ADI 运行时镜像）均**不包含**在本仓库或公开发行包中，仅保留接口与文档说明。
+```sh
+mkdir -p /opt/airdock/data && chmod 700 /opt/airdock/data
+cd /opt/airdock/data
+airdock pair-usb
+```
 
-## 致谢（Acknowledgements）
+看到生成 `rp-pairing.plist` 就可以拔掉数据线了，以后全程无线操作。
 
-- 早期核心架构与续签思路参考了 [BartolomeoRusso9/AltKeeper](https://github.com/BartolomeoRusso9/AltKeeper)（MIT）。
-- iOS 侧载与签名流程基于 [nab138/isideload](https://github.com/nab138/isideload)（MIT）与 [isideload-apple-codesign](https://crates.io/crates/isideload-apple-codesign)（MPL-2.0）。
-- iOS 无线配对、RSD 隧道、AFC、Misagent、DVT、Cryptex DDI 与 DebugProxy 通信基于 [jkcoxson/idevice](https://github.com/jkcoxson/idevice)（MIT）。
-- iOS 26 / 27 TXM `brk #0xf00d` 通用断点握手协议参考社区公开规范（含 StikJIT / Kernarium 公开接口文档）；本仓库独立实现，未复用任何 AGPL 代码。
+### 3. 打开网页登录 Apple ID
 
-完整第三方许可证声明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+进入软路由后台 **服务 → AirDock**，登录你的 Apple ID（勾选保存密码才能在后台自动续签）。连上设备后，页面会显示当前已侧载的应用和剩余天数；把 `.ipa` 拖进右侧就能无线签名并安装。
+
+### 4. 按需开启远程 JIT
+
+在页面里展开 **远程 JIT 与 iPad 快捷指令**：
+1. 先点一次 **拉取开发者镜像（约 17 MB）**（命令行也可以跑 `airdock ddi-fetch --ddi-dir /opt/airdock/data/ddi`）。
+2. 在应用列表里点 **启动 JIT** 即可远程打开并完成握手。
+3. 想在 iPad 桌面上一点图标就自动开 JIT，点 **生成 / 重置快捷指令令牌**，按页面显示的 3 行参数填进 iPad 的“快捷指令”即可（令牌只放行局域网和 WireGuard 内网请求）。
+
+## 仓库里不包含什么
+
+- 本仓库全部代码以 **MIT** 协议开源，只包含 AirDock 自身源码与打包脚本。
+- 仓库和发行包里**不包含**任何第三方专有文件（例如 Apple DLL、Windows 组件、Linux 内核或预打包的 `/opt/akadi-vm` 虚拟机镜像）。如果你打算用纯本地 KVM 方案，可以按 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) 里的分步教程自己构建。
+
+## 致谢
+
+- 早期续签思路与基础结构参考了 [BartolomeoRusso9/AltKeeper](https://github.com/BartolomeoRusso9/AltKeeper)（MIT）。
+- 签名与开发者接口调用基于 [nab138/isideload](https://github.com/nab138/isideload)（MIT）与 [isideload-apple-codesign](https://crates.io/crates/isideload-apple-codesign)（MPL-2.0）。
+- iOS 无线隧道、安装、描述文件、DVT、Cryptex DDI 与调试代理通信基于 [jkcoxson/idevice](https://github.com/jkcoxson/idevice)（MIT）。
+- iOS 26 / 27 的 `brk #0xf00d` 断点握手参照社区公开的通用协议自行实现，未复制任何 AGPL 代码。
+
+第三方依赖许可清单见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
