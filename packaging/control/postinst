@@ -7,12 +7,21 @@ if [ -x /etc/init.d/altkeeper ]; then
     /etc/init.d/altkeeper disable >/dev/null 2>&1 || true
 fi
 
-# 2. 若首次迁移且已有 /etc/altkeeper/credentials.json，以 0600 权限平滑复制到 /etc/airdock/
+# 2. 若首次迁移且已有 /etc/altkeeper/credentials.json，以 0600 权限平滑复制到 /etc/airdock/；
+#    若是全新软路由两者均不存在，则自动生成 24 位随机 web_pin（默认仅绑定 127.0.0.1 供 LuCI 代理访问，开箱即用）。
 mkdir -p /etc/airdock
 chmod 700 /etc/airdock
 if [ ! -s /etc/airdock/credentials.json ] && [ -s /etc/altkeeper/credentials.json ]; then
     cp -p /etc/altkeeper/credentials.json /etc/airdock/credentials.json
     chmod 600 /etc/airdock/credentials.json
+elif [ ! -s /etc/airdock/credentials.json ]; then
+    gen_pin="$(tr -dc 'A-Za-z0-9' </dev/urandom 2>/dev/null | head -c 24 || true)"
+    [ -z "$gen_pin" ] && gen_pin="$(cat /proc/sys/kernel/random/uuid 2>/dev/null | tr -d '-' | head -c 24)"
+    if [ -n "$gen_pin" ]; then
+        umask 077
+        printf '{"web_pin":"%s"}\n' "$gen_pin" > /etc/airdock/credentials.json
+        chmod 600 /etc/airdock/credentials.json
+    fi
 fi
 
 # 3. 从旧版 UCI 继承 bind / phone / enabled，并绑定已有 /opt/altkeeper/data 避免破坏 backing file

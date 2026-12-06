@@ -18,14 +18,19 @@
 
 ## 快速使用（OpenWrt / iStoreOS x86_64）
 
+完整全新软路由部署步骤与三种 Anisette 认证后端（默认公共 / 自建 Docker `anisette-v3-server` / 进阶本地 KVM ADI `/opt/akadi-vm` 协议与目录契约）请查看 **[部署与本地 ADI 配置指南（docs/DEPLOYMENT.md）](docs/DEPLOYMENT.md)**。
+
 ```sh
-# 安装独立单二进制 IPK（零 Python 依赖，零 glibc .so）
+# 1. 安装独立单二进制 IPK（零 Python 依赖，零 glibc .so，全新软路由自动初始化 0600 凭据与 uhttpd 同源流式反代）
 opkg install ./luci-app-airdock_0.4.0-1_x86_64.ipk
 
-# 首次拉取 iOS 26.4+ / 27 Cryptex 开发者镜像（约 17.2 MiB，也可在 Web 界面一键拉取）
+# 2. 首次 USB 无线配对（仅需一次）
+mkdir -p /opt/airdock/data && cd /opt/airdock/data && airdock pair-usb
+
+# 3. 拉取 iOS 26.4+ / 27 Cryptex 开发者镜像（约 17.2 MiB，也可在 Web 界面一键拉取）
 airdock ddi-fetch --ddi-dir /opt/airdock/data/ddi
 
-# 命令行直接触发远程 TXM JIT（或通过 Web / iPad 快捷指令 POST /api/jit/launch）
+# 4. 命令行直接触发远程 TXM JIT（或通过 Web / iPad 快捷指令 POST /api/jit/launch）
 airdock jit-launch <bundle-id>
 ```
 
