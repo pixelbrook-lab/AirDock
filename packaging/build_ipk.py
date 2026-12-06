@@ -9,9 +9,29 @@ import tarfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
-def make_tar_gz(entries):
+def make_tar_gz(entries, include_dirs=False):
     raw = io.BytesIO()
     with tarfile.open(fileobj=raw, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        if include_dirs:
+            dirs = set()
+            for arcname, _, _ in entries:
+                parts = pathlib.PurePosixPath(arcname).parts
+                cur = []
+                for p in parts[:-1]:
+                    cur.append(p)
+                    d = "/".join(cur)
+                    if d != ".":
+                        dirs.add(d)
+            for d in sorted(dirs):
+                ti = tarfile.TarInfo(name=d + "/")
+                ti.type = tarfile.DIRTYPE
+                ti.mode = 0o755
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = "root"
+                ti.gname = "root"
+                ti.mtime = 1767225600
+                tf.addfile(ti)
         for arcname, data, mode in entries:
             ti = tarfile.TarInfo(name=arcname)
             ti.size = len(data)
@@ -66,7 +86,7 @@ def main():
             0o644,
         ),
     ]
-    data_tar = make_tar_gz(data_entries)
+    data_tar = make_tar_gz(data_entries, include_dirs=True)
     installed_size = sum(len(d) for _, d, _ in data_entries)
 
     control_txt = (
