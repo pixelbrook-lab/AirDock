@@ -1,6 +1,6 @@
 [package]
 name = "airdock"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2021"
 description = "Lightweight single-binary iOS sideloading, wireless auto-renewal, and remote TXM JIT manager for OpenWrt / iStoreOS routers"
 license = "MIT"
@@ -51,10 +51,12 @@ zip = { version = "8", default-features = false, features = ["deflate"] }
 # vendor/isideload 基于 isideload 0.3.17 (MIT)：
 # 1) src/anisette/remote_v3/mod.rs 将客户端标识调整为 "com.apple.akd/1.0" 以规避 Apple 503；
 # 2) src/sideload/cert_identity.rs 按团队证书 Issued 状态、公钥指纹与有效期匹配，解除固定机器名依赖；
-# 3) src/sideload/install.rs 将 AFC 传输读盘缓冲放大至 256 KiB 堆缓冲以加速 1–2 GB 大 IPA 安装。
-# idevice 固定到上游 jkcoxson/idevice rev 49e9584 (MIT)，内置 jktcp 0.1.8 (8192 MSS) 与 iOS 26.4+/27 cryptexd。
+# 3) src/sideload/install.rs 将 AFC 传输读盘缓冲对齐 256 KiB 背压窗口并在上传前清理旧 PublicStaging 残留以稳定安装 1–2 GB 大 IPA。
+# idevice 固定到上游 jkcoxson/idevice rev 49e9584 (MIT)；
+# vendor/jktcp 基于 jktcp 0.1.8 (MIT)：修复 Partial ACK 队头未裁剪死锁，并将重传退避放宽至 500ms..4s × 10（~31.5s）以扛住 iPad Wi-Fi DTIM 省电周期与大包刷盘停顿。
 [patch.crates-io]
 isideload = { path = "vendor/isideload" }
+jktcp = { path = "vendor/jktcp" }
 idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e9584" }
 
 [profile.release]

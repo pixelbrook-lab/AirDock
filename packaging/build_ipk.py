@@ -55,7 +55,7 @@ def read_lf(path: pathlib.Path) -> bytes:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=pathlib.Path, required=True)
-    parser.add_argument("--version", default="0.4.1-1")
+    parser.add_argument("--version", default="0.4.2-1")
     parser.add_argument("--arch", default="x86_64")
     parser.add_argument("--out", type=pathlib.Path, required=True)
     args = parser.parse_args()

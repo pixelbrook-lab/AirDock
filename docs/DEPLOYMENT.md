@@ -13,7 +13,7 @@
 去仓库的 [Releases](https://github.com/pixelbrook-lab/AirDock/releases) 下载 `luci-app-airdock_<版本>_x86_64.ipk`，传到软路由的 `/tmp` 目录，SSH 登录后执行：
 
 ```sh
-opkg install /tmp/luci-app-airdock_0.4.1-1_x86_64.ipk
+opkg install /tmp/luci-app-airdock_0.4.2-1_x86_64.ipk
 ```
 
 安装脚本会自动帮你做好三件事：

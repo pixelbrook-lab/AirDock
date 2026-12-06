@@ -100,6 +100,7 @@ pub async fn connect_with(
         .map_err(dbg)?;
 
     let tcp = TcpStream::connect(addr).await.map_err(dbg)?;
+    let _ = tcp.set_nodelay(true);
     let mut client = RemotePairingClient::new(RpPairingSocket::new(tcp), HOST_NAME);
     client
         .connect(&mut pf, || async { ask_pin().await })
@@ -116,6 +117,8 @@ pub async fn connect_with(
     let stream = TcpStream::connect(SocketAddr::new(addr.ip(), port))
         .await
         .map_err(dbg)?;
+    // 禁用外层 Nagle 算法，避免 40–200ms 延迟 ACK 撞上内层 jktcp 200ms 初始 RTO
+    let _ = stream.set_nodelay(true);
     let tunnel = connect_tls_psk_tunnel_native(stream, &key)
         .await
         .map_err(dbg)?;
@@ -125,7 +128,16 @@ pub async fn connect_with(
     let their_ip: IpAddr = info.server_address.parse().map_err(dbg)?;
     let inner: Box<dyn ReadWrite> = Box::new(tunnel.into_inner());
     let mut adapter = Adapter::new(Box::new(inner), our_ip, their_ip);
-    adapter.set_mss((info.mtu as usize).saturating_sub(60));
+    // 限制单分段 MSS ≤ 4096 且内层发送窗口为 256 KiB，配合 TCP_NODELAY 与 vendor/jktcp Partial ACK 修复
+    let safe_mss = (info.mtu as usize).saturating_sub(60).clamp(1220, 4096);
+    adapter.set_mss(safe_mss);
+    adapter.set_send_window(256 * 1024);
+    tracing::info!(
+        "remote tunnel ready: addr={} mtu={} mss={} send_window=262144",
+        addr,
+        info.mtu,
+        safe_mss
+    );
     let mut adapter = adapter.to_async_handle();
 
     let rsd_stream = adapter.connect(info.server_rsd_port).await.map_err(dbg)?;

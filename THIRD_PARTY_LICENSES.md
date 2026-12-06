@@ -64,9 +64,11 @@ SOFTWARE.
 
 ---
 
-## 3. idevice (MIT License)
+## 3. idevice & jktcp (MIT License)
 
-Communication with iOS Remote Pairing, RSD, Misagent, AFC, InstallationProxy, Cryptex DDI, DVT, and DebugProxy is powered by [jkcoxson/idevice](https://github.com/jkcoxson/idevice) under the MIT License.
+Communication with iOS Remote Pairing, RSD, Misagent, AFC, InstallationProxy, Cryptex DDI, DVT, and DebugProxy is powered by [jkcoxson/idevice](https://github.com/jkcoxson/idevice) and [jkcoxson/jktcp](https://github.com/jkcoxson/jktcp) under the MIT License.
+
+`vendor/jktcp` is vendored from `jktcp` 0.1.8 (MIT, Copyright (c) Jackson Coxson; full license text preserved in `vendor/jktcp/LICENSE`) with local fixes for Partial ACK trimming and Wi-Fi large-IPA retransmission backoff.
 
 ---
 

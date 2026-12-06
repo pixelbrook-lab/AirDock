@@ -28,7 +28,7 @@ For a plain-language walkthrough—including step-by-step instructions to build 
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases) and install it on your router:
 
 ```sh
-opkg install ./luci-app-airdock_0.4.1-1_x86_64.ipk
+opkg install ./luci-app-airdock_0.4.2-1_x86_64.ipk
 ```
 
 On a fresh router, the post-install script generates a random PIN in `/etc/airdock/credentials.json` (`0600`, bound to `127.0.0.1` for LuCI proxy access) and adds the `/airdock-stream` streaming upload prefix to `uhttpd`.

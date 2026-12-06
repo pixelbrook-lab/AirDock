@@ -28,7 +28,7 @@ AirDock 是一个跑在 OpenWrt / iStoreOS 软路由上的轻量工具，用来�
 到 [Releases](https://github.com/pixelbrook-lab/AirDock/releases) 下载 `luci-app-airdock_<版本>_x86_64.ipk`，传到软路由后安装：
 
 ```sh
-opkg install ./luci-app-airdock_0.4.1-1_x86_64.ipk
+opkg install ./luci-app-airdock_0.4.2-1_x86_64.ipk
 ```
 
 装完后，安装脚本会自动生成一个随机管理密码（存放在 `/etc/airdock/credentials.json`，仅限本机 LuCI 代理访问），并自动配好 `uhttpd` 的大文件上传路径。

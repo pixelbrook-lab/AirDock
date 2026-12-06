@@ -88,7 +88,7 @@ dependencies = [
 
 [[package]]
 name = "airdock"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2305,8 +2305,6 @@ dependencies = [
 [[package]]
 name = "jktcp"
 version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f67259b6408391e66f7d7fd3dbef41ef3bc65e1d67f4c8d5512f2e59835f7844"
 dependencies = [
  "futures",
  "getrandom 0.3.4",

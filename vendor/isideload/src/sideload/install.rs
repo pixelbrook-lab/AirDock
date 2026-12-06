@@ -28,6 +28,8 @@ pub async fn install_app(
         "PublicStaging/{}",
         app_path.file_name().ok_or_report()?.to_string_lossy()
     );
+    // 清理上次可能残留在设备 PublicStaging 的半截目录，避免大包重传失败或堆积空间
+    let _ = afc_client.remove_all(&dir).await;
     let total_size = get_dir_size(app_path).unwrap_or(1) as f64;
     let mut uploaded = 0;
     let cb = |progress: f64| {
@@ -82,6 +84,8 @@ pub async fn install_app_rsd(
         "PublicStaging/{}",
         app_path.file_name().ok_or_report()?.to_string_lossy()
     );
+    // 清理上次可能残留在设备 PublicStaging 的半截目录，避免大包重传失败或堆积空间
+    let _ = afc_client.remove_all(&dir).await;
     let total_size = get_dir_size(app_path).unwrap_or(1) as f64;
     let mut uploaded = 0;
     let cb = |pct: f64| {
@@ -175,6 +179,7 @@ fn afc_upload_dir<'a>(
 
                 use std::io::Read;
                 let mut input = std::fs::File::open(&path)?;
+                // 256 KiB 对齐内层 jktcp 发送窗口，兼顾息屏高 RTT 吞吐与背压稳态
                 let mut buffer = vec![0u8; 256 * 1024];
                 loop {
                     let count = input.read(&mut buffer)?;

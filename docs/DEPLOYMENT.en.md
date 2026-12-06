@@ -13,7 +13,7 @@ This guide walks through setting up AirDock on a brand-new x86_64 OpenWrt / iSto
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases), copy it to `/tmp` on your router, and install it over SSH:
 
 ```sh
-opkg install /tmp/luci-app-airdock_0.4.1-1_x86_64.ipk
+opkg install /tmp/luci-app-airdock_0.4.2-1_x86_64.ipk
 ```
 
 The post-install script handles three things for you:

@@ -450,6 +450,9 @@ pub async fn install_bundle_inproc(
             extension.write_info().map_err(phone::dbg)?;
         }
     }
+    // 大包（如 1–2 GB）在注册 App ID 与就地签名阶段可能耗时数十秒；先释放初始隧道，
+    // 签名完成后再建立新鲜隧道并挂载 Heartbeat 保活，避免无线传输中途因老隧道超时断开。
+    drop(l);
     on_event(json!({"event": "stage", "stage": "signing", "team": team.team_id, "bundle_id": id}));
     // Preserve bundle identifiers so updates do not silently create another app.
     let ids = match app.register_app_ids(&mut session, &team).await {
@@ -566,11 +569,52 @@ pub async fn install_bundle_inproc(
             .map_err(|_| "code_signing_failed".to_string())?;
     }
     on_event(json!({"event": "stage", "stage": "installing"}));
+    let mut l = link_with(addr, opts).await?;
+    // 在大包无线推送与安装期间持续维持 HeartbeatClient 心跳，防止设备端休眠断链
+    let hb_handle = match idevice::heartbeat::HeartbeatClient::connect_rsd(&mut l.adapter, &mut l.hs).await {
+        Ok(mut hb) => Some(tokio::spawn(async move {
+            let mut interval = 15u64;
+            while let Ok(next_iv) = hb.get_marco(interval.saturating_add(5)).await {
+                interval = next_iv.clamp(5, 30);
+                if hb.send_polo().await.is_err() {
+                    break;
+                }
+            }
+        })),
+        Err(e) => {
+            tracing::warn!("install heartbeat unavailable: {e:?}");
+            None
+        }
+    };
+    struct InstallHeartbeatGuard(Option<tokio::task::JoinHandle<()>>);
+    impl Drop for InstallHeartbeatGuard {
+        fn drop(&mut self) {
+            if let Some(h) = self.0.take() {
+                h.abort();
+            }
+        }
+    }
+    let _hb_guard = InstallHeartbeatGuard(hb_handle);
+
     isideload::sideload::install::install_app_rsd(&mut l.adapter, &mut l.hs, &bundle, |pct| {
         on_event(json!({"event": "progress", "percent": pct}));
     })
     .await
-    .map_err(|_| "device_installation_failed".to_string())?;
+    .map_err(|e| {
+        tracing::error!("install_app_rsd failed for {id}: {e:?}");
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open("install-device-error.private.log")
+        {
+            let _ = writeln!(f, "{e:?}");
+        }
+        "device_installation_failed".to_string()
+    })?;
     on_event(json!({"event": "stage", "stage": "verifying"}));
     let installed = app_info(&mut l, &id)
         .await?
