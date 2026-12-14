@@ -27,6 +27,7 @@ mod daemon;
 mod device_lock;
 mod env;
 mod events;
+mod inventory;
 mod jit;
 mod manager;
 mod phone;
@@ -35,6 +36,7 @@ mod profile_cleanup;
 mod queue;
 mod registry;
 mod renewal;
+mod repair;
 mod scheduler;
 mod web;
 
@@ -176,7 +178,38 @@ pub async fn cmd_renew(
     min_days: i64,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<(), String> {
-    cmd_renew_with(addr, &phone::ConnectOptions::from_env(), dry_run, force, min_days, say).await
+    let opts = phone::ConnectOptions::from_env();
+    if !dry_run && (0..=30).contains(&min_days) {
+        let before = manager::inspect_device_inproc(addr, &opts).await?;
+        let apps = before["apps"].as_array().ok_or("no_installed_apps")?;
+        let missing = inventory::problems(apps);
+        let now = config::now_secs();
+        let targets = apps
+            .iter()
+            .filter(|a| {
+                !inventory::blocked(a)
+                    && (force
+                        || a["expires_at"]
+                            .as_u64()
+                            .is_some_and(|e| e <= now + min_days as u64 * 86400))
+            })
+            .filter_map(|a| a["bundle"].as_str().map(String::from))
+            .collect::<std::collections::HashSet<_>>();
+        if !targets.is_empty() {
+            let mut pinned = opts.clone();
+            pinned.expected_udid = before["device"]["udid"].as_str().map(String::from);
+            let checked = manager::renew_device_inproc(addr, &pinned, Some(&targets), say).await?;
+            if checked["verified"] != true {
+                return Err("renewal_partial_missing_profiles".into());
+            }
+        } else if missing > 0 {
+            return Err("renewal_partial_missing_profiles".into());
+        } else {
+            say("Nothing to renew: skipping Apple sign-in.");
+        }
+        return Ok(());
+    }
+    cmd_renew_with(addr, &opts, dry_run, force, min_days, None, say).await
 }
 
 pub async fn cmd_renew_with(
@@ -185,6 +218,7 @@ pub async fn cmd_renew_with(
     dry_run: bool,
     force: bool,
     min_days: i64,
+    selected: Option<&std::collections::HashSet<String>>,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<(), String> {
     let acc = apple::load_account(Path::new("."))?;
@@ -192,19 +226,35 @@ pub async fn cmd_renew_with(
     let team_id = acc.team_id.clone().ok_or("team not saved: sign in again")?;
 
     say("Connecting to the phone...");
-    let (found_addr, mut link) = phone::connect_auto_with(addr, PAIRING_FILE, opts, &mut *say).await?;
+    let (found_addr, mut link) =
+        phone::connect_auto_with(addr, PAIRING_FILE, opts, &mut *say).await?;
     let raw_before = link.misagent.copy_all().await.map_err(dbg)?;
-    let profiles: Vec<_> = raw_before.iter()
+    let profiles: Vec<_> = raw_before
+        .iter()
         .filter_map(|raw| profile::parse(raw).map(|p| (p, raw.as_slice())))
         .collect();
-    let current_bytes = profiles.iter().map(|(p, raw)| (p.uuid.as_str(), *raw)).collect();
+    let current_bytes = profiles
+        .iter()
+        .map(|(p, raw)| (p.uuid.as_str(), *raw))
+        .collect();
     let installed = phone::installed_bundle_ids(&mut link).await?;
-    let expected_udid=link.hs.properties.get("UniqueDeviceID").and_then(|v|v.as_string()).unwrap_or("").to_string();
+    let expected_udid = link
+        .hs
+        .properties
+        .get("UniqueDeviceID")
+        .and_then(|v| v.as_string())
+        .unwrap_or("")
+        .to_string();
     let mine: Vec<&profile::PhoneProfile> = profiles
         .iter()
         .map(|(p, _)| p)
         .filter(|p| p.team_id.as_deref() == Some(team_id.as_str()))
-        .filter(|p| p.bundle_id.as_deref().is_some_and(|id|profile::belongs_to_installed_app(id,&installed)))
+        .filter(|p| {
+            p.bundle_id.as_deref().is_some_and(|id| {
+                inventory::owner(id, installed.iter())
+                    .is_some_and(|host| selected.is_none_or(|ids| ids.contains(host)))
+            })
+        })
         .collect();
     say(&format!(
         "{} profiles on the phone, {} for team {team_id}",
@@ -222,7 +272,9 @@ pub async fn cmd_renew_with(
     for p in &latest {
         if let (Some(bundle), Some(days)) = (p.bundle_id.as_deref(), p.days_left()) {
             if !force && days > min_days && !app_groups::is_hamster_member(bundle, &team_id) {
-                say(&format!("   {bundle}: expires in {days} days, no renewal needed"));
+                say(&format!(
+                    "   {bundle}: expires in {days} days, no renewal needed"
+                ));
             }
         }
     }
@@ -252,10 +304,14 @@ pub async fn cmd_renew_with(
             let bundle = p.bundle_id.as_deref().ok_or("renewal_bundle_missing")?;
             if dry_run {
                 if !ids.iter().any(|a| a.identifier == bundle) {
-                    say(&format!("   {bundle}: App ID missing on Apple, WOULD REGISTER (dry run)"));
+                    say(&format!(
+                        "   {bundle}: App ID missing on Apple, WOULD REGISTER (dry run)"
+                    ));
                 } else {
                     let days = p.days_left().unwrap_or(-1);
-                    say(&format!("   {bundle}: expires in {days} days, WOULD RENEW (dry run)"));
+                    say(&format!(
+                        "   {bundle}: expires in {days} days, WOULD RENEW (dry run)"
+                    ));
                 }
                 continue;
             }
@@ -275,7 +331,11 @@ pub async fn cmd_renew_with(
         if let Some(main_id) = main_id {
             // A failed download or authorization check above leaves both old
             // profiles intact. Verify the physical device before the first write.
-            let actual = link.hs.properties.get("UniqueDeviceID").and_then(|v| v.as_string());
+            let actual = link
+                .hs
+                .properties
+                .get("UniqueDeviceID")
+                .and_then(|v| v.as_string());
             if expected_udid.is_empty() || actual != Some(expected_udid.as_str()) {
                 return Err("renewal_device_mismatch".into());
             }
@@ -288,13 +348,30 @@ pub async fn cmd_renew_with(
             renewal::verify_installed_pair(main_id, &team_id, &actual, &replacements)?;
         }
         say("Final check on the phone:");
-        profile_cleanup::cleanup(&mut link,&raw_before,&replacements,&team_id,&installed,&expected_udid,
-            Path::new("profile-backups"),say).await.map_err(|e| {
-                if e=="profile_cleanup_restore_required" || e=="profile_cleanup_failed_restored" {e}
-                else {say(&format!("Profile cleanup skipped: {e}"));"profile_cleanup_precheck_failed".into()}
-            })?;
+        profile_cleanup::cleanup(
+            &mut link,
+            &raw_before,
+            &replacements,
+            &team_id,
+            &installed,
+            &expected_udid,
+            Path::new("profile-backups"),
+            say,
+        )
+        .await
+        .map_err(|e| {
+            if e == "profile_cleanup_restore_required" || e == "profile_cleanup_failed_restored" {
+                e
+            } else {
+                say(&format!("Profile cleanup skipped: {e}"));
+                "profile_cleanup_precheck_failed".into()
+            }
+        })?;
         let after = phone_profiles(&mut link).await?;
-        for p in after.iter().filter(|p| p.team_id.as_deref() == Some(team_id.as_str())) {
+        for p in after
+            .iter()
+            .filter(|p| p.team_id.as_deref() == Some(team_id.as_str()))
+        {
             say(&profile_line(p));
         }
     }
@@ -309,12 +386,17 @@ async fn prepare_renewal(
     paired: bool,
     say: &mut (dyn FnMut(&str) + Send),
 ) -> Result<Vec<u8>, String> {
-    let bundle = installed.bundle_id.as_deref().ok_or("renewal_bundle_missing")?;
+    let bundle = installed
+        .bundle_id
+        .as_deref()
+        .ok_or("renewal_bundle_missing")?;
     let existing = ids.iter().find(|a| a.identifier == bundle);
     let mut app = match existing {
         Some(app) => app.clone(),
         None => {
-            say(&format!("   {bundle}: App ID missing on Apple, registering the existing identifier..."));
+            say(&format!(
+                "   {bundle}: App ID missing on Apple, registering the existing identifier..."
+            ));
             let app = apple::register_renewal_app_id(session, team, bundle).await?;
             if app.identifier != bundle {
                 return Err("renewal_app_id_mismatch".into());
@@ -323,36 +405,66 @@ async fn prepare_renewal(
         }
     };
     if installed.increased_memory_limit && existing.is_none() {
-        say(&format!("   {bundle}: restoring INCREASED_MEMORY_LIMIT capability..."));
+        say(&format!(
+            "   {bundle}: restoring INCREASED_MEMORY_LIMIT capability..."
+        ));
         if let Err(e) = apple::enable_increased_memory_limit(session, team, &app).await {
-            say(&format!("      warning: failed to restore INCREASED_MEMORY_LIMIT: {e}"));
+            say(&format!(
+                "      warning: failed to restore INCREASED_MEMORY_LIMIT: {e}"
+            ));
         }
     }
     let days = installed.days_left().unwrap_or(-1);
-    say(&format!("   {bundle}: expires in {days} days, downloading a new profile..."));
+    say(&format!(
+        "   {bundle}: expires in {days} days, downloading a new profile..."
+    ));
     let mut new = if paired {
         app_groups::member_profile(session, team, &mut app).await?
     } else {
         apple::download_profile(session, team, &app).await?
     };
     let mut bytes: Vec<u8> = new.encoded_profile.into();
-    if installed.increased_memory_limit && existing.is_some() &&
-        profile::parse(&bytes).is_some_and(|p| !p.increased_memory_limit) {
-        say(&format!("   {bundle}: enabling INCREASED_MEMORY_LIMIT on App ID and redownloading profile..."));
-        if apple::enable_increased_memory_limit(session, team, &app).await.is_ok() {
+    if installed.increased_memory_limit
+        && existing.is_some()
+        && profile::parse(&bytes).is_some_and(|p| !p.increased_memory_limit)
+    {
+        say(&format!(
+            "   {bundle}: enabling INCREASED_MEMORY_LIMIT on App ID and redownloading profile..."
+        ));
+        if apple::enable_increased_memory_limit(session, team, &app)
+            .await
+            .is_ok()
+        {
             new = apple::download_profile(session, team, &app).await?;
             bytes = new.encoded_profile.into();
         }
     }
+    let parsed = profile::parse(&bytes).ok_or("renewal_profile_invalid")?;
+    if parsed.team_id.as_deref() != Some(&team.team_id)
+        || parsed.bundle_id.as_deref() != Some(bundle)
+        || parsed
+            .expires
+            .is_none_or(|t| std::time::SystemTime::from(t) <= std::time::SystemTime::now())
+    {
+        return Err("renewal_profile_identity_or_expiry".into());
+    }
+    if installed.increased_memory_limit && !parsed.increased_memory_limit {
+        return Err("increased_memory_limit_missing".into());
+    }
     if paired {
         app_groups::validate_profile(&bytes, bundle, &team.team_id)?;
-        let expiry = profile::parse(&bytes).and_then(|p| p.expires).map(std::time::SystemTime::from);
+        let expiry = profile::parse(&bytes)
+            .and_then(|p| p.expires)
+            .map(std::time::SystemTime::from);
         let previous = installed.expires.map(std::time::SystemTime::from);
-        if !expiry.zip(previous).is_some_and(|(new, old)| new > old) {
+        if previous.is_some() && !expiry.zip(previous).is_some_and(|(new, old)| new > old) {
             return Err("hamster_renewal_expiry_not_extended".into());
         }
     }
-    say(&format!("      nuovo profilo valido fino al {}", new.date_expire.to_xml_format()));
+    say(&format!(
+        "      nuovo profilo valido fino al {}",
+        new.date_expire.to_xml_format()
+    ));
     Ok(bytes)
 }
 

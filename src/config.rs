@@ -99,9 +99,12 @@ pub fn load_daemon_config(
     data_override: Option<PathBuf>,
     runtime_override: Option<PathBuf>,
 ) -> Result<DaemonConfig, String> {
-    let uci_path = [Path::new("/etc/config/airdock"), Path::new("/etc/config/altkeeper")]
-        .into_iter()
-        .find(|p| p.is_file());
+    let uci_path = [
+        Path::new("/etc/config/airdock"),
+        Path::new("/etc/config/altkeeper"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file());
     let uci = uci_path
         .and_then(|p| fs::read_to_string(p).ok())
         .map(|raw| parse_uci_main(&raw))
@@ -126,9 +129,7 @@ pub fn load_daemon_config(
         if let Ok(sock) = host_str.parse::<SocketAddr>() {
             sock
         } else {
-            let ip: IpAddr = host_str
-                .parse()
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+            let ip: IpAddr = host_str.parse().unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
             SocketAddr::new(ip, port)
         }
     };
@@ -218,7 +219,9 @@ pub fn load_daemon_config(
 
 /// 读取或更新 `/etc/airdock/credentials.json` 中的 `jit_token`（保持原有 `web_pin` 与 `0600` 权限）。
 pub fn save_jit_token(token: &str) -> Result<PathBuf, String> {
-    let target = if Path::new("/etc/airdock").is_dir() || !Path::new("/etc/altkeeper/credentials.json").is_file() {
+    let target = if Path::new("/etc/airdock").is_dir()
+        || !Path::new("/etc/altkeeper/credentials.json").is_file()
+    {
         PathBuf::from("/etc/airdock/credentials.json")
     } else {
         PathBuf::from("/etc/altkeeper/credentials.json")
@@ -259,14 +262,15 @@ pub fn now_f64() -> f64 {
 
 /// 以 `0600` 权限原子写入私有文件（tmp -> fchmod -> write -> fsync -> rename）。
 pub fn atomic_write_private(path: &Path, content: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
         let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
     }
     let tmp = path.with_file_name(format!(
-        ".{}.new.{}",
+        ".{}.new.{}.{}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
-        std::process::id()
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
     ));
     let mut f = OpenOptions::new()
         .write(true)
@@ -281,7 +285,14 @@ pub fn atomic_write_private(path: &Path, content: &[u8]) -> Result<(), String> {
     f.sync_all()
         .map_err(|e| format!("fsync {}: {e}", tmp.display()))?;
     drop(f);
-    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+    fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    File::open(parent)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| format!("sync directory: {e}"))
 }
 
 pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), String> {
@@ -303,7 +314,10 @@ pub fn disk_free_bytes(path: &Path) -> Result<u64, String> {
     let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
     let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut st) };
     if rc != 0 {
-        return Err(format!("statvfs failed: {}", std::io::Error::last_os_error()));
+        return Err(format!(
+            "statvfs failed: {}",
+            std::io::Error::last_os_error()
+        ));
     }
     Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
@@ -341,16 +355,19 @@ mod tests {
 # comment
 config main 'main'
     option enabled '1'
-    option bind '192.168.31.1'
-    option phone '10.66.66.4:49152'
+    option bind '192.168.1.1'
+    option phone '10.0.0.42:49152'
 
 config other 'extra'
     option bind '0.0.0.0'
 "#;
         let map = parse_uci_main(sample);
         assert_eq!(map.get("enabled").map(String::as_str), Some("1"));
-        assert_eq!(map.get("bind").map(String::as_str), Some("192.168.31.1"));
-        assert_eq!(map.get("phone").map(String::as_str), Some("10.66.66.4:49152"));
+        assert_eq!(map.get("bind").map(String::as_str), Some("192.168.1.1"));
+        assert_eq!(
+            map.get("phone").map(String::as_str),
+            Some("10.0.0.42:49152")
+        );
     }
 
     #[test]

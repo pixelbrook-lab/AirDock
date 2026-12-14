@@ -296,17 +296,17 @@ mod tests {
 
     #[test]
     fn parse_bonjour_ipv4_resolved_line() {
-        let line = "=;br-lan;IPv4;iPad;_remotepairing._tcp;local;iPad.local;192.168.31.191;49152;";
+        let line = "=;br-lan;IPv4;iPad;_remotepairing._tcp;local;iPad.local;192.168.1.42;49152;";
         assert_eq!(
             parse_bonjour_line(line),
-            Some(("192.168.31.191".into(), 49152))
+            Some(("192.168.1.42".into(), 49152))
         );
         assert_eq!(parse_bonjour_line("+;br-lan;IPv4;iPad;_remotepairing._tcp;local"), None);
     }
 
     #[test]
     fn parse_netlink_neighbor_ipv4_reachable() {
-        // 16B nlmsghdr + 12B ndmsg + 8B RTA (len=8, kind=1, ip=192.168.31.191)
+        // 16B nlmsghdr + 12B ndmsg + 8B RTA (len=8, kind=1, ip=192.168.1.42)
         let mut msg = Vec::new();
         msg.extend_from_slice(&36u32.to_ne_bytes()); // len
         msg.extend_from_slice(&28u16.to_ne_bytes()); // RTM_NEWNEIGH
@@ -318,8 +318,8 @@ mod tests {
         msg.extend_from_slice(&[0u8; 2]); // flags/type
         msg.extend_from_slice(&8u16.to_ne_bytes()); // rta_len
         msg.extend_from_slice(&1u16.to_ne_bytes()); // NDA_DST
-        msg.extend_from_slice(&[192, 168, 31, 191]);
+        msg.extend_from_slice(&[192, 168, 1, 42]);
         let evs = parse_neighbor_events(&msg);
-        assert_eq!(evs, vec![("192.168.31.191".into(), true, 2)]);
+        assert_eq!(evs, vec![("192.168.1.42".into(), true, 2)]);
     }
 }

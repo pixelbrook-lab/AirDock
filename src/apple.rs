@@ -449,6 +449,7 @@ mod session_persistence_tests {
     fn quota_requires_a_provisioned_identity_and_a_reported_nonnegative_count() {
         use isideload::anisette::AnisetteProvider;
         // The CLI selects this provider at startup before creating its HTTP client.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut state = plist::Dictionary::new();
         state.insert("keychain_identifier".into(), plist::Value::Data(vec![7; 16]));

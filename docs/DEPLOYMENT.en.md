@@ -4,6 +4,23 @@
 
 This guide walks through setting up AirDock on a brand-new x86_64 OpenWrt / iStoreOS router from scratch, choosing an Anisette backend, and—if you want a fully self-contained router—building the optional local `/opt/akadi-vm` runtime step by step.
 
+<a id="upgrade-044"></a>
+
+## Upgrading an existing router to 0.4.4
+
+1. Let running tasks finish. Keep the existing IPK. Back up UCI, pairing, account, signing material and the actual data directory. Preserve the backing image and overlay paths for local ADI. Keep these backups private.
+2. Check the package against SHA256SUMS before using the install command below. The service restarts briefly. If opkg keeps your configuration and writes an `-opkg` template, compare them before making changes.
+3. Check `airdock version` and the app list. Keep `/opt/altkeeper/data` for migrated installations. The persistent inventory lives under `manager/managed-apps.json` in the active data directory. It survives history cleanup. Initial import requires verified installation receipts or existing signatures observed on the device.
+4. For an installed app with a missing profile, use its individual repair button. This contacts Apple and may re-register the original App ID. It uses an existing certificate and checks the installed identity, version and entitlements before writing. An unsupported extension may require the original package. Check the expiry dates and reopen the app to confirm your data.
+
+### Interpreting results
+
+- The manual due action selects apps expiring within 72 hours. The all-apps action renews verifiable apps. Missing profiles require an explicit repair. Each host and its extensions are checked together.
+- The scheduler uses each app's dates. Network events and signature deadlines trigger checks. After failed connectivity checks, the fallback interval is about 2 hours, 30 minutes or 10 minutes depending on urgency. Account and device cooldowns still apply.
+- The dashboard shows 30 recent checks from a bounded log of up to 14 days and 336 entries per device. Similar observations are coalesced. Connection status becomes uncertain after 5 minutes.
+- Interrupted uploads can resume on the same page for 10 minutes from the last write. Closing the page or restarting the service requires a new upload.
+- To roll back, pause automatic jobs, keep the latest pairing and signing state, and use the previous package with its matching private backup. Restoring expired profiles cannot extend their lifetime.
+
 ---
 
 ## 1. Fresh Router Setup (5 Minutes)
@@ -13,7 +30,7 @@ This guide walks through setting up AirDock on a brand-new x86_64 OpenWrt / iSto
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases), copy it to `/tmp` on your router, and install it over SSH:
 
 ```sh
-opkg install /tmp/luci-app-airdock_0.4.2-1_x86_64.ipk
+opkg install /tmp/luci-app-airdock_0.4.4-1_x86_64.ipk
 ```
 
 The post-install script handles three things for you:

@@ -7,7 +7,14 @@ pub struct RenewalBatch<'a> {
 }
 
 fn due(p: &PhoneProfile, force: bool, min_days: i64) -> bool {
-    force || p.days_left().unwrap_or(-1) <= min_days
+    force
+        || p.expires.is_none_or(|d| {
+            std::time::SystemTime::from(d)
+                .duration_since(std::time::SystemTime::now())
+                .map_or(true, |left| {
+                    left.as_secs() <= (min_days.max(0) as u64).saturating_mul(86400)
+                })
+        })
 }
 
 /// iOS can retain several profiles for a bundle. Check the newest one for

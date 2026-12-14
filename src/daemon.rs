@@ -13,20 +13,22 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::{
-    Json, Router,
     body::Bytes,
     extract::{ConnectInfo, DefaultBodyLimit, Path as AxumPath, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post, put},
+    Json, Router,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::adi_local::LocalAdiMachine;
 use crate::apple::{self, TfaChannel};
-use crate::config::{DaemonConfig, acquire_singleton_lock, generate_random_token, now_f64, now_secs, save_jit_token};
+use crate::config::{
+    acquire_singleton_lock, generate_random_token, now_f64, now_secs, save_jit_token, DaemonConfig,
+};
 use crate::events::RouterEvents;
 use crate::jit::{self, JitLaunchRequest};
 use crate::phone::ConnectOptions;
@@ -93,7 +95,12 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
 
     let activity_lock = Arc::new(tokio::sync::Mutex::new(()));
     let queue = InstallQueue::open(&cfg.data_dir, activity_lock);
-    let scheduler = PresenceScheduler::open(&cfg.automation_file, &cfg.data_dir, queue.clone());
+    let scheduler = PresenceScheduler::open(
+        &cfg.automation_file,
+        &cfg.data_dir,
+        queue.clone(),
+        cfg.phone,
+    );
     scheduler.spawn_workers();
 
     let events = RouterEvents::new();
@@ -320,8 +327,14 @@ async fn auth_guard(State(st): State<Arc<DaemonState>>, req: Request, next: Next
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
-    h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
@@ -367,35 +380,53 @@ async fn handle_state(State(st): State<Arc<DaemonState>>) -> Json<Value> {
         "profiles_total": 0,
     });
     let mut apps: Vec<Value> = Vec::new();
-    if detected.get("last_query").and_then(Value::as_f64).unwrap_or(0.0) > 0.0 {
-        phone["reachable"] = json!(detected.get("online").and_then(Value::as_bool).unwrap_or(false));
-        phone["checking"] = json!(false);
-        phone["checked_at"] = detected.get("last_probe").cloned().unwrap_or(Value::Null);
-        phone["address"] = detected.get("address").cloned().unwrap_or(Value::Null);
-        if let Some(arr) = detected.get("apps").and_then(Value::as_array) {
+    if detected
+        .get("last_query")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        > 0.0
+    {
+        let checked = detected
+            .get("last_query")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.);
+        let reachable = detected["online"].as_bool().unwrap_or(false);
+        let latest = if reachable {
+            checked
+        } else {
+            detected["last_probe"].as_f64().unwrap_or(checked)
+        };
+        phone["reachable"] = if !(0.0..=300.0).contains(&(now_f - latest)) {
+            Value::Null
+        } else {
+            json!(reachable)
+        };
+        phone["checked_at"] = detected["last_probe"].clone();
+        phone["verified_at"] = detected["last_query"].clone();
+        phone["address"] = detected["address"].clone();
+        phone["profiles_total"] = detected["profiles_total"].clone();
+        phone["error"] = detected["error_code"].clone();
+        if let Some(arr) = detected["apps"].as_array() {
             for a in arr {
-                if let Some(exp) = a.get("expires_at").and_then(Value::as_f64) {
-                    let mut item = a.clone();
-                    let days = ((exp - now_f) / 86400.0).floor() as i64;
-                    item["days"] = json!(days);
-                    item["level"] = json!(if days <= 1 {
-                        "bad"
-                    } else if days <= 3 {
-                        "soon"
-                    } else {
-                        "ok"
-                    });
-                    apps.push(item);
-                }
+                let mut item = a.clone();
+                let left = a["expires_at"].as_f64().map(|exp| exp - now_f);
+                item["days"] = json!(left.map(|s| (s / 86400.).floor() as i64));
+                item["level"] = json!(match left {
+                    Some(s) if s > 3. * 86400. => "ok",
+                    Some(s) if s > 86400. => "soon",
+                    _ => "bad",
+                });
+                apps.push(item);
             }
         }
     }
 
     if let Some(devices) = manager.get("devices").and_then(Value::as_array).cloned() {
-        if let Some(sel) = default_id
-            .as_deref()
-            .and_then(|id| devices.iter().find(|d| d.get("id").and_then(Value::as_str) == Some(id)))
-        {
+        if let Some(sel) = default_id.as_deref().and_then(|id| {
+            devices
+                .iter()
+                .find(|d| d.get("id").and_then(Value::as_str) == Some(id))
+        }) {
             let name = sel
                 .get("name")
                 .and_then(Value::as_str)
@@ -428,25 +459,28 @@ async fn handle_state(State(st): State<Arc<DaemonState>>) -> Json<Value> {
         });
     }
 
-    let job = st.queue.renewal_job().unwrap_or_else(|| {
-        json!({"kind": "", "running": false, "lines": [], "ok": Value::Null})
-    });
+    let job = st
+        .queue
+        .renewal_job()
+        .unwrap_or_else(|| json!({"kind": "", "running": false, "lines": [], "ok": Value::Null}));
 
     let asking = st.tfa.asking.load(Ordering::SeqCst);
     let login_snap = st.login.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let code_error = st
-        .tfa
-        .last_error
-        .lock()
-        .ok()
-        .and_then(|e| e.clone());
-    let login_phase = if asking { "needs_code" } else { login_snap.phase };
+    let code_error = st.tfa.last_error.lock().ok().and_then(|e| e.clone());
+    let login_phase = if asking {
+        "needs_code"
+    } else {
+        login_snap.phase
+    };
 
     let activity_busy = st.queue.activity_lock.try_lock().is_err();
     let jit_running = st.jit_busy.load(Ordering::SeqCst);
     let busy = st.login_busy.load(Ordering::SeqCst)
         || jit_running
-        || manager.get("busy").and_then(Value::as_bool).unwrap_or(false)
+        || manager
+            .get("busy")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
         || st.scheduler.is_busy()
         || activity_busy;
     let jit_token_configured = st
@@ -513,6 +547,25 @@ async fn handle_renew(
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
     let mode = body.get("mode").and_then(Value::as_str).unwrap_or("due");
+    let repair;
+    let mode = if mode == "repair" {
+        let id = body["bundle"].as_str().unwrap_or("");
+        if jit::validate_bundle_id(id).is_err() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"请选择待恢复的应用"})),
+            );
+        }
+        repair = format!("repair:{id}");
+        repair.as_str()
+    } else if mode.starts_with("repair:") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error":"补签请求缺少目标"})),
+        );
+    } else {
+        mode
+    };
     match st.scheduler.queue_manual(mode) {
         Ok(res) => (StatusCode::OK, Json(json!({"ok": true, "automation": res}))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.message}))),
@@ -662,7 +715,12 @@ async fn handle_jit_launch(
     if let Err(e) = jit::validate_bundle_id(&bundle_id) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error": e})));
     }
-    let phone_override = match body.phone.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    let phone_override = match body
+        .phone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         Some(s) => match s.parse::<SocketAddr>() {
             Ok(sock) => Some(sock),
             Err(_) => {
@@ -846,7 +904,9 @@ async fn handle_login(
     {
         return (
             StatusCode::CONFLICT,
-            Json(json!({"error": "Another operation is already running: please wait for it to finish."})),
+            Json(
+                json!({"error": "Another operation is already running: please wait for it to finish."}),
+            ),
         );
     }
     *st.login.lock().unwrap_or_else(|e| e.into_inner()) = LoginState {
@@ -1002,14 +1062,21 @@ mod tests {
             extract_stream_chunk_job_id(&format!("/airdock-stream/api/ipa/jobs/{id}/chunks")),
             Some(id)
         );
-        assert_eq!(extract_stream_chunk_job_id("/api/ipa/jobs/a/b/chunks"), None);
+        assert_eq!(
+            extract_stream_chunk_job_id("/api/ipa/jobs/a/b/chunks"),
+            None
+        );
         assert_eq!(extract_stream_chunk_job_id("/api/manager/chunk"), None);
     }
 
     #[test]
     fn jit_token_ip_guard_allows_lan_wg_and_blocks_public() {
-        assert!(is_private_or_vpn_ip("192.168.31.191".parse::<IpAddr>().unwrap()));
-        assert!(is_private_or_vpn_ip("10.66.66.4".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_vpn_ip(
+            "192.168.1.42".parse::<IpAddr>().unwrap()
+        ));
+        assert!(is_private_or_vpn_ip(
+            "10.0.0.42".parse::<IpAddr>().unwrap()
+        ));
         assert!(is_private_or_vpn_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
         assert!(!is_private_or_vpn_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
         assert!(const_time_eq("secret-token-1234", "secret-token-1234"));

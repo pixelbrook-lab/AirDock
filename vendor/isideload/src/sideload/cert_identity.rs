@@ -6,7 +6,7 @@ use hex::ToHex;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_RSA_SHA256};
 use rootcause::{option_ext::OptionExt, prelude::*};
 use rsa::{
-    RsaPrivateKey,
+    PrivateKey as RsaPrivateKey,
     pkcs1::EncodeRsaPublicKey,
     pkcs8::{DecodePrivateKey, EncodePrivateKey, LineEnding},
 };
@@ -143,6 +143,22 @@ impl CertificateIdentity {
             private_key: pr,
             signing_key,
         })
+    }
+
+    /// Recovery must never create a key, revoke a certificate or issue a new one.
+    pub async fn existing_der(
+        email: &str,
+        session: &mut DeveloperSession,
+        team: &DeveloperTeam,
+        storage: &dyn SideloadingStorage,
+    ) -> Result<Option<Vec<u8>>, Report> {
+        let name = format!("{}/key", hex::encode(Sha256::digest(email.as_bytes())));
+        let Some(bytes) = storage.retrieve_data(&name)? else { return Ok(None) };
+        let key = RsaPrivateKey::from_pkcs8_der(&bytes)?;
+        let Some((cert, _)) = Self::find_matching(&key, session, team).await? else {
+            return Ok(None);
+        };
+        Ok(cert.cert_content.map(|der| der.as_ref().to_vec()))
     }
 
     async fn retrieve_private_key(

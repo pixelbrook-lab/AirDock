@@ -6,10 +6,16 @@ AirDock is a small, single-binary daemon for x86_64 OpenWrt / iStoreOS routers. 
 
 Your PC or Mac does not need to stay on. Once paired, the router handles renewals automatically whenever your device is on your home Wi-Fi or WireGuard VPN.
 
+## Upgrading to 0.4.4
+
+Check the managed app list in LuCI after upgrading. A missing provisioning profile stays visible if the installation was previously verified. Use the affected app's repair button to request its missing profile. The operation checks the device, team, installed version, existing certificate and required entitlements. It preserves installed apps and other profiles.
+
+Keep the original data directory during migration. Back up configuration, pairing and signing material and let active jobs finish. Keep installation history until the first inventory check completes. See [upgrade and recovery](docs/DEPLOYMENT.en.md#upgrade-044).
+
 ## What It Does
 
 - **Hands-off 7-day renewal**: Watches for your paired iPhone or iPad to appear on LAN or WireGuard and refreshes expiring provisioning profiles before they lapse, while backing up and cleaning superseded profiles.
-- **Single static binary, low memory**: Compiled as one `x86_64-unknown-linux-musl` static executable (~10.7 MB, no Python, no extra `.so` libraries). Uses around 12 MB RAM at idle, with no `mdns-sd` broadcaster running.
+- A single static Linux executable runs on the router without Python or extra shared libraries. Memory use varies with devices and workload.
 - **Handles 1–2 GB IPAs**: Streams 4 MB raw binary chunks through `uhttpd`'s same-origin proxy (`proxy_prefix`) straight to disk instead of buffering Base64 in memory. Automatically checks whether an app declares `com.apple.developer.kernel.increased-memory-limit` and enables that capability on free Apple accounts too.
 - **Remote JIT without burning an app slot**: Works on iOS / iPadOS 17 through 27, including iOS 26.4+ / 27 Cryptex DDI mounting and TXM `brk #0xf00d` region preparation. Detaches cleanly as soon as JIT is ready—no local loopback VPN or extra debugger app needed on the iPad.
 - **Flexible Anisette backends**: Works out of the box with a public Anisette v3 server, or you can point it to your own Docker `anisette-v3-server`, or build an optional local KVM runtime (`/opt/akadi-vm`) on the router itself.
@@ -34,7 +40,7 @@ For a plain-language walkthrough—including step-by-step instructions to build 
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases) and install it on your router:
 
 ```sh
-opkg install ./luci-app-airdock_0.4.2-1_x86_64.ipk
+opkg install ./luci-app-airdock_0.4.4-1_x86_64.ipk
 ```
 
 On a fresh router, the post-install script generates a random PIN in `/etc/airdock/credentials.json` (`0600`, bound to `127.0.0.1` for LuCI proxy access) and adds the `/airdock-stream` streaming upload prefix to `uhttpd`.

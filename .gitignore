@@ -31,6 +31,13 @@ pin.txt
 /state/
 /profili-salvati/
 /profile-backups/
+/manager/
+/automation/
+*.ipa
+pairings/
+*.private.json
+.device-operation.lock
+.renew-log.lock
 /data/
 /akadi-vm/
 /dist/

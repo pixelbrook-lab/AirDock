@@ -22,7 +22,7 @@ return view.extend({
     o.description = '127.0.0.1 仅供 LuCI 内部访问；填写本机局域网地址可同时保留独立端口密码入口。';
 
     o = s.option(form.Value, 'phone', '默认设备地址（可选）');
-    o.placeholder = '10.66.66.4:49152';
+    o.placeholder = '192.0.2.42:49152';
     o.description = '留空则按设备注册表与事件监听自动连接，支持局域网与 WireGuard。';
     o.validate = function(section, value) {
       if (!value) return true;

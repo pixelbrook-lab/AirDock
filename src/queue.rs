@@ -17,20 +17,26 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::Notify;
 
 use crate::backups::{BackupBeginToken, ProfileBackups};
 use crate::config::{atomic_write_json, atomic_write_private, disk_free_bytes, now_f64, now_secs};
 use crate::phone::ConnectOptions;
-use crate::registry::{DeviceRow, remember_device};
+use crate::registry::{remember_device, DeviceRow};
 
 pub const MIB: u64 = 1024 * 1024;
-pub const TERMINAL_STATES: &[&str] = &["installed", "failed", "cancelled", "expired", "needs_attention"];
+pub const TERMINAL_STATES: &[&str] = &[
+    "installed",
+    "failed",
+    "cancelled",
+    "expired",
+    "needs_attention",
+];
 
 #[derive(Debug, Clone)]
 pub struct QueueError {
@@ -88,12 +94,16 @@ pub fn error_message_for_code(code: &str) -> Option<&'static str> {
         "app_id_registration_failed" => {
             Some("Apple 应用标识注册请求失败；详细诊断已保存在服务器，请勿反复重试")
         }
-        "app_id_quota_exceeded" => Some("Apple 应用标识名额不足，需等待已有 App ID 到期后再上传安装"),
+        "app_id_quota_exceeded" => {
+            Some("Apple 应用标识名额不足，需等待已有 App ID 到期后再上传安装")
+        }
         "app_id_unavailable" => Some("应用标识已被其他开发者占用；已有应用未被改名或删除"),
         "app_id_invalid" => Some("Apple 拒绝了应用标识格式，请检查 IPA 包内标识"),
         "app_id_name_invalid" => Some("Apple 拒绝了应用注册名称，请检查 IPA 包内名称"),
         "profile_download_failed" => Some("签名描述文件获取失败，请稍后核对账户状态"),
-        "app_group_configuration_invalid" => Some("仓输入法主应用与键盘的共享组声明不一致，请核对 IPA"),
+        "app_group_configuration_invalid" => {
+            Some("仓输入法主应用与键盘的共享组声明不一致，请核对 IPA")
+        }
         "app_group_authorization_failed" => Some("Apple 未能为仓输入法和键盘关联共享组"),
         "app_group_profile_mismatch" => Some("仓输入法的描述文件缺少匹配的团队、应用标识或共享组"),
         "app_group_signature_mismatch" => Some("仓输入法签名后的共享组校验失败，安装已停止"),
@@ -180,7 +190,9 @@ fn macho_requirement(data: &[u8]) -> Result<MachoCheck, QueueError> {
         }
         if cmd == 0x21 || cmd == 0x2c {
             if count < 20 || u32::from_le_bytes(data[off + 16..off + 20].try_into().unwrap()) != 0 {
-                return Err(QueueError::new("这是加密的 App Store 二进制，不能直接重签安装"));
+                return Err(QueueError::new(
+                    "这是加密的 App Store 二进制，不能直接重签安装",
+                ));
             }
         }
         if cmd == 0x32 {
@@ -405,7 +417,9 @@ pub fn inspect_ipa(path: &Path, expanded_limit: u64) -> Result<Value, QueueError
                         if a <= b {
                             if let Ok(pv) = plist::from_bytes::<plist::Value>(&raw[a..b + 8]) {
                                 if let Some(pd) = pv.as_dictionary() {
-                                    if let Some(tn) = pd.get("TeamName").and_then(plist::Value::as_string) {
+                                    if let Some(tn) =
+                                        pd.get("TeamName").and_then(plist::Value::as_string)
+                                    {
                                         developer = tn.chars().take(256).collect();
                                     }
                                     if let Some(ti) = pd
@@ -548,10 +562,7 @@ pub struct InstallQueue {
 }
 
 impl InstallQueue {
-    pub fn open(
-        data_dir: &Path,
-        activity_lock: Arc<tokio::sync::Mutex<()>>,
-    ) -> Arc<Self> {
+    pub fn open(data_dir: &Path, activity_lock: Arc<tokio::sync::Mutex<()>>) -> Arc<Self> {
         let root = data_dir.join("manager");
         let temp = root.join("temporary");
         let _ = fs::create_dir_all(&temp);
@@ -580,7 +591,12 @@ impl InstallQueue {
         }
         // 兼容旧版单设备升级至多设备注册表
         if disk.config.devices.is_empty() {
-            if let Some(udid) = disk.device.get("udid").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            if let Some(udid) = disk
+                .device
+                .get("udid")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
                 let addr = disk.config.device_address.clone();
                 let _ = remember_device(
                     &mut disk.config.devices,
@@ -594,6 +610,14 @@ impl InstallQueue {
             }
         }
 
+        // Seed before recovery or history retention can remove a verified installation.
+        if let Err(e) = crate::inventory::Inventory::migrate(data_dir, &disk.jobs) {
+            push_notice(
+                &mut disk.notices,
+                &format!("受管应用记录未保存，请检查磁盘和备份：{e}"),
+                None,
+            );
+        }
         let me = Arc::new(Self {
             data_dir: data_dir.to_path_buf(),
             root,
@@ -623,7 +647,11 @@ impl InstallQueue {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut interrupted_notices: Vec<(String, String)> = Vec::new();
         for j in g.jobs.iter_mut() {
-            let st = j.get("state").and_then(Value::as_str).unwrap_or("").to_string();
+            let st = j
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             if st == "uploading" {
                 j["state"] = json!("cancelled");
                 j["message"] = json!("服务重启，未完成的上传已清理");
@@ -677,10 +705,16 @@ impl InstallQueue {
                 active.push(j);
             }
         }
-        if term.len() > 100 {
-            let cut = term.len() - 100;
-            term.drain(0..cut);
-        }
+        // New completions are typically at the front of the old active list.
+        let completed = |j: &Value| {
+            j["finished"]
+                .as_f64()
+                .or_else(|| j["updated"].as_f64())
+                .or_else(|| j["created"].as_f64())
+                .unwrap_or(0.)
+        };
+        term.sort_by(|a, b| completed(b).total_cmp(&completed(a)));
+        term.truncate(100);
         active.extend(term);
         g.jobs = active;
         if g.notices.len() > 30 {
@@ -699,7 +733,7 @@ impl InstallQueue {
                 atomic_write_private(&self.file, &bytes).map_err(QueueError::new)?;
                 return Ok(());
             }
-            if let Some(pos) = g.jobs.iter().position(|j| {
+            if let Some(pos) = g.jobs.iter().rposition(|j| {
                 j.get("state")
                     .and_then(Value::as_str)
                     .is_some_and(|s| TERMINAL_STATES.contains(&s))
@@ -781,6 +815,7 @@ impl InstallQueue {
     ) -> Result<DeviceRow, String> {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = &mut g.config;
+        let old = cfg.devices.clone();
         let row = remember_device(
             &mut cfg.devices,
             &mut cfg.default_device_id,
@@ -789,7 +824,19 @@ impl InstallQueue {
             address,
             pairing,
         )?;
-        let _ = self.save_locked(&mut g);
+        // Do not rewrite every job for an unchanged device heartbeat.
+        let changed = old.iter().find(|d| d.id == row.id).is_none_or(|d| {
+            d.name != row.name
+                || d.model != row.model
+                || d.os != row.os
+                || d.pairing != row.pairing
+                || d.addresses != row.addresses
+                || d.name_source != row.name_source
+                || (d.last_seen / 1800.).floor() != (row.last_seen / 1800.).floor()
+        });
+        if changed {
+            self.save_locked(&mut g).map_err(|e| e.message)?;
+        }
         Ok(row)
     }
 
@@ -822,7 +869,10 @@ impl InstallQueue {
         self.save_locked(&mut g)
     }
 
-    pub fn resolve_targets(&self, selected: Option<&[String]>) -> Result<Vec<DeviceRow>, QueueError> {
+    pub fn resolve_targets(
+        &self,
+        selected: Option<&[String]>,
+    ) -> Result<Vec<DeviceRow>, QueueError> {
         let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ids: Vec<String> = match selected {
             Some(list) => {
@@ -874,6 +924,8 @@ impl InstallQueue {
             "time": now_f64(),
             "ok": ok,
             "title": title,
+            "kind": if title.starts_with("远程 JIT"){"jit"}else{"renew"},
+            "partial": title.contains("部分完成"),
             "device_id": device_id,
             "device_name": device_name,
             "error_code": code.map(|c| c.chars().take(80).collect::<String>()),
@@ -941,7 +993,10 @@ impl InstallQueue {
                     if let Some(arr) = live.get_mut("lines").and_then(Value::as_array_mut) {
                         arr.push(json!(format!("错误码：{code}")));
                         if let Some(msg) = err_msg {
-                            arr.push(json!(redact_emails(msg).chars().take(2000).collect::<String>()));
+                            arr.push(json!(redact_emails(msg)
+                                .chars()
+                                .take(2000)
+                                .collect::<String>()));
                         }
                         if arr.len() > 160 {
                             let cut = arr.len() - 160;
@@ -957,6 +1012,14 @@ impl InstallQueue {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 self.set_backup_warning_locked(&mut g, &e);
             }
+        }
+    }
+
+    pub fn renewal_summary(&self, partial: bool, title: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(job) = g.renewal_live.as_mut() {
+            job["partial"] = json!(partial);
+            job["summary"] = json!(title);
         }
     }
 
@@ -980,8 +1043,11 @@ impl InstallQueue {
             "time": now_f64() as u64,
             "detail": code_or_err,
         }));
-        self.backups
-            .log_event(code, "备份维护未完成；不影响本次续签结果", Some(code_or_err));
+        self.backups.log_event(
+            code,
+            "备份维护未完成；不影响本次续签结果",
+            Some(code_or_err),
+        );
     }
 
     pub fn public(&self, device_states: &HashMap<String, Value>) -> Value {
@@ -1092,12 +1158,13 @@ impl InstallQueue {
     }
 
     pub fn preflight(&self, body: &Value) -> Result<Value, QueueError> {
-        let selected_ids: Option<Vec<String>> = body.get("device_ids").and_then(Value::as_array).map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        });
+        let selected_ids: Option<Vec<String>> =
+            body.get("device_ids").and_then(Value::as_array).map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            });
         let targets = self.resolve_targets(selected_ids.as_deref())?;
 
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1125,17 +1192,18 @@ impl InstallQueue {
         if !filename.to_ascii_lowercase().ends_with(".ipa") {
             return Err(QueueError::new("请选择 IPA 文件"));
         }
-        let active_count = g
+        let active_uploads = g
             .jobs
             .iter()
             .filter(|j| {
-                !j.get("state")
-                    .and_then(Value::as_str)
+                !j["state"]
+                    .as_str()
                     .is_some_and(|s| TERMINAL_STATES.contains(&s))
             })
-            .count();
-        if active_count >= 3 {
-            return Err(QueueError::new("安装队列已满，最多等待三个任务"));
+            .filter_map(|j| j["group_id"].as_str().or_else(|| j["id"].as_str()))
+            .collect::<HashSet<_>>();
+        if active_uploads.len() >= 3 {
+            return Err(QueueError::new("安装队列已满，最多等待三个上传批次"));
         }
         // 预留 2x 体积 + 256 MiB（解压后会立即清理当前任务的 original.ipa，且就地签名不翻倍占盘）
         let reserve = size.saturating_mul(2).saturating_add(256 * MIB);
@@ -1254,10 +1322,28 @@ impl InstallQueue {
         if g.jobs[idx].get("state").and_then(Value::as_str) != Some("uploading") {
             return Err(QueueError::new("任务不在上传状态"));
         }
-        let received = g.jobs[idx].get("received").and_then(Value::as_u64).unwrap_or(0);
+        let received = g.jobs[idx]
+            .get("received")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let size = g.jobs[idx].get("size").and_then(Value::as_u64).unwrap_or(0);
         if offset != received {
-            return Err(QueueError::new("上传偏移不一致，请重新上传"));
+            // A response may be lost *after* the write. Acknowledge only the identical
+            // last segment, never accept an overlap with different content.
+            if offset.checked_add(raw.len() as u64) == Some(received) {
+                let mut last = vec![0; raw.len()];
+                let same = File::open(self.temp.join(id).join("original.ipa"))
+                    .and_then(|mut f| {
+                        f.seek(SeekFrom::Start(offset))?;
+                        f.read_exact(&mut last)
+                    })
+                    .is_ok()
+                    && last == raw;
+                if same {
+                    return Ok(json!({"received":received,"replayed":true}));
+                }
+            }
+            return Err(QueueError::new("上传偏移不一致，请核对文件后重新上传"));
         }
         if received.saturating_add(raw.len() as u64) > size {
             return Err(QueueError::new("上传数据超过允许范围"));
@@ -1289,7 +1375,7 @@ impl InstallQueue {
             }
         }
         if new_received % (4 * MIB) < raw.len() as u64 || new_received == size {
-            let _ = self.save_locked(&mut g);
+            self.save_locked(&mut g)?;
         }
         Ok(json!({"received": new_received}))
     }
@@ -1348,6 +1434,9 @@ impl InstallQueue {
             .iter()
             .position(|j| j.get("id").and_then(Value::as_str) == Some(id))
             .ok_or_else(|| QueueError::new("任务不存在"))?;
+        if g.jobs[idx]["state"] != "uploading" {
+            return Err(QueueError::new("上传已结束或取消，请刷新任务列表"));
+        }
         g.upload_tickets.retain(|_, t| t.job_id != id);
 
         let (sha, meta) = match computed {
@@ -1359,8 +1448,14 @@ impl InstallQueue {
         };
 
         let size = g.jobs[idx].get("size").and_then(Value::as_u64).unwrap_or(0);
-        let received = g.jobs[idx].get("received").and_then(Value::as_u64).unwrap_or(0);
-        let expanded = meta.get("expanded_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let received = g.jobs[idx]
+            .get("received")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let expanded = meta
+            .get("expanded_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         let reserved = size.saturating_add(expanded).saturating_add(64 * MIB);
         if self.free_for_locked(&g, Some(id)) < reserved.saturating_sub(received) as i64 {
             let msg = "IPA 解压后需要的空间不足";
@@ -1386,14 +1481,13 @@ impl InstallQueue {
             let mut sib = template.clone();
             let sid = uuid::Uuid::new_v4().simple().to_string();
             sib["id"] = json!(sid);
-            sib["device_name"] = json!(
-                tgt.get("alias")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| tgt.get("name").and_then(Value::as_str))
-                    .or_else(|| tgt.get("model").and_then(Value::as_str))
-                    .unwrap_or("iOS 设备")
-            );
+            sib["device_name"] = json!(tgt
+                .get("alias")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .or_else(|| tgt.get("name").and_then(Value::as_str))
+                .or_else(|| tgt.get("model").and_then(Value::as_str))
+                .unwrap_or("iOS 设备"));
             sib["target"] = tgt;
             let sdir = self.temp.join(&sid);
             if fs::create_dir_all(&sdir).is_err()
@@ -1424,6 +1518,11 @@ impl InstallQueue {
     }
 
     fn end_job_locked(&self, g: &mut QueueInner, idx: usize, state: &str, message: &str) {
+        self.mark_ended_locked(g, idx, state, message);
+        let _ = self.save_locked(g);
+    }
+
+    fn mark_ended_locked(&self, g: &mut QueueInner, idx: usize, state: &str, message: &str) {
         let clipped: String = message.chars().take(512).collect();
         let now = now_f64();
         let jid = g.jobs[idx]
@@ -1441,7 +1540,7 @@ impl InstallQueue {
         if matches!(state, "failed" | "needs_attention") {
             push_notice(&mut g.notices, &clipped, Some(&jid));
         }
-        let _ = self.save_locked(g);
+        g.upload_tickets.retain(|_, t| t.job_id != jid);
     }
 
     pub fn action(&self, path: &str, body: &Value) -> Result<Value, QueueError> {
@@ -1458,7 +1557,10 @@ impl InstallQueue {
                 }
                 QueueError::new(e)
             })?;
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).backup_warning = None;
+            self.inner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .backup_warning = None;
             return Ok(res);
         }
         if path.ends_with("/records-delete") {
@@ -1485,7 +1587,10 @@ impl InstallQueue {
                 .iter()
                 .position(|j| j.get("id").and_then(Value::as_str) == Some(id))
                 .ok_or_else(|| QueueError::new("任务不存在"))?;
-            let st = g.jobs[idx].get("state").and_then(Value::as_str).unwrap_or("");
+            let st = g.jobs[idx]
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("");
             if TERMINAL_STATES.contains(&st) {
                 return Ok(json!({"job": g.jobs[idx]}));
             }
@@ -1497,7 +1602,13 @@ impl InstallQueue {
                 self.end_job_locked(&mut g, idx, "cancelled", "任务已取消，文件已清理");
             }
             self.wake.notify_one();
-            return Ok(json!({"job": g.jobs[idx]}));
+            let result = g
+                .jobs
+                .iter()
+                .find(|j| j["id"] == id)
+                .cloned()
+                .unwrap_or_else(|| json!({"id":id,"state":"cancelled"}));
+            return Ok(json!({"job": result}));
         }
         if path.ends_with("/ack") {
             let id = body.get("id").and_then(Value::as_str).unwrap_or("");
@@ -1564,7 +1675,12 @@ impl InstallQueue {
         let ids: Vec<String> = body
             .get("ids")
             .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
             .unwrap_or_default();
         if ids.len() > 200 {
             return Err(QueueError::new("记录选择无效"));
@@ -1577,6 +1693,8 @@ impl InstallQueue {
 
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            crate::inventory::Inventory::migrate(&self.data_dir, &g.jobs)
+                .map_err(QueueError::new)?;
             let lock_file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1655,18 +1773,31 @@ impl InstallQueue {
             let st = j.get("state").and_then(Value::as_str).unwrap_or("");
             let updated = j.get("updated").and_then(Value::as_f64).unwrap_or(0.0);
             let expires = j.get("expires").and_then(Value::as_f64).unwrap_or(f64::MAX);
-            if st == "uploading" && now - updated > 180.0 {
+            if st == "uploading" && now - updated > 600.0 {
                 to_end.push((idx, "cancelled", "上传连接中断或超时，文件已清理"));
             } else if st == "waiting" && now > expires {
-                to_end.push((idx, "expired", "等待设备超时，IPA 已删除；需要安装时请重新上传"));
+                to_end.push((
+                    idx,
+                    "expired",
+                    "等待设备超时，IPA 已删除；需要安装时请重新上传",
+                ));
             }
         }
-        for (idx, st, msg) in to_end {
-            self.end_job_locked(&mut g, idx, st, msg);
+        // Hold the same mutex throughout; do not reorder until all marks are applied.
+        if !to_end.is_empty() {
+            for (idx, st, msg) in to_end {
+                self.mark_ended_locked(&mut g, idx, st, msg);
+            }
+            let _ = self.save_locked(&mut g);
         }
     }
 
-    fn extract_job_ipa(&self, job_id: &str, expanded_bytes: u64, reserve_mb: u64) -> Result<PathBuf, QueueError> {
+    fn extract_job_ipa(
+        &self,
+        job_id: &str,
+        expanded_bytes: u64,
+        reserve_mb: u64,
+    ) -> Result<PathBuf, QueueError> {
         let dir = self.temp.join(job_id);
         let ipa = dir.join("original.ipa");
         let out = dir.join("extracted");
@@ -1722,7 +1853,10 @@ impl InstallQueue {
                     .map_err(|_| QueueError::new("写入磁盘失败"))?;
             }
             let exec = entry.unix_mode().unwrap_or(0) & 0o111 != 0;
-            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(if exec { 0o755 } else { 0o600 }));
+            let _ = fs::set_permissions(
+                &dest,
+                fs::Permissions::from_mode(if exec { 0o755 } else { 0o600 }),
+            );
         }
         // 解压成功后立即删除本任务目录的 original.ipa 释放 NVMe 峰值空间（多设备硬链接 sibling 不受影响）
         let _ = fs::remove_file(&ipa);
@@ -1766,7 +1900,11 @@ impl InstallQueue {
         let Some(job) = next_job else {
             return;
         };
-        let job_id = job.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let job_id = job
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
         let Ok(_activity) = self.activity_lock.try_lock() else {
             return;
         };
@@ -1792,11 +1930,12 @@ impl InstallQueue {
 
         if let Some(target_val) = job.get("target") {
             let tid = target_val.get("id").and_then(Value::as_str).unwrap_or("");
-            let expected_udid = target_val.get("udid").and_then(Value::as_str).unwrap_or("").to_string();
-            let current = self
-                .devices_snapshot()
-                .into_iter()
-                .find(|r| r.id == tid);
+            let expected_udid = target_val
+                .get("udid")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let current = self.devices_snapshot().into_iter().find(|r| r.id == tid);
             let addresses: Vec<String> = current
                 .as_ref()
                 .map(|r| r.addresses.clone())
@@ -1804,13 +1943,23 @@ impl InstallQueue {
                     target_val
                         .get("addresses")
                         .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(String::from)
+                                .collect()
+                        })
                         .unwrap_or_default()
                 });
             let pairing = current
                 .as_ref()
                 .and_then(|r| r.pairing.clone())
-                .or_else(|| target_val.get("pairing").and_then(Value::as_str).map(String::from));
+                .or_else(|| {
+                    target_val
+                        .get("pairing")
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                });
 
             for addr_str in addresses {
                 let Ok(sock) = addr_str.parse::<SocketAddr>() else {
@@ -1860,13 +2009,22 @@ impl InstallQueue {
             else {
                 return;
             };
-            let st = g.jobs[idx].get("state").and_then(Value::as_str).unwrap_or("");
-            let exp = g.jobs[idx].get("expires").and_then(Value::as_f64).unwrap_or(0.0);
+            let st = g.jobs[idx]
+                .get("state")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let exp = g.jobs[idx]
+                .get("expires")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
             if st != "waiting" || now_f64() > exp {
                 return;
             }
             let meta = g.jobs[idx]["metadata"].clone();
-            let expanded = meta.get("expanded_bytes").and_then(Value::as_u64).unwrap_or(0);
+            let expanded = meta
+                .get("expanded_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
             if self.free_for_locked(&g, Some(&job_id)) < (expanded + 64 * MIB) as i64 {
                 self.end_job_locked(&mut g, idx, "failed", "安装前磁盘空间不足，IPA 已清理");
                 return;
@@ -1945,7 +2103,10 @@ impl InstallQueue {
             {
                 let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 g.config.retry_after = now_f64() + 21600.0;
-                let _ = self.save_locked(&mut g);
+                if self.save_locked(&mut g).is_err(){
+                    g.config.retry_after=0.;
+                    return Err(QueueError::new("签名保护状态无法保存，已停止安装"));
+                }
             }
 
             let bundle_str = bundle_dir.to_string_lossy().into_owned();
@@ -2111,12 +2272,24 @@ impl InstallQueue {
                     Ok((device, installed)) => {
                         g.jobs[idx]["verified_app"] = installed["app"].clone();
                         g.jobs[idx]["signing_team"] = installed["team"].clone();
+                        g.jobs[idx]["signed_members"] = installed["signed_members"].clone();
+                        let mut receipt = g.jobs[idx].clone();
+                        receipt["state"] = json!("installed");
+                        receipt["finished"] = json!(now_secs());
+                        if let Err(e) =
+                            crate::inventory::Inventory::migrate(&self.data_dir, &[receipt])
+                        {
+                            push_notice(
+                                &mut g.notices,
+                                &format!("安装已完成，受管应用台账待重试：{e}"),
+                                Some(&job_id),
+                            );
+                        }
                         g.config.retry_after = 0.0;
-                        let is_default = g.device.get("udid") == device.get("udid");
-                        let note = if is_default {
-                            "已安装并核对版本；默认设备的续签调度将自动检查"
+                        let note = if g.config.devices.iter().any(|d| device["udid"] == d.udid) {
+                            "已安装并核对版本，将按该设备的规则检查签名"
                         } else {
-                            "已安装并核对版本；当前自动续签仅管理默认设备，此设备尚未纳入"
+                            "已安装并核对版本，请先识别设备以启用续签"
                         };
                         self.end_job_locked(&mut g, idx, "installed", note);
                         true
@@ -2148,7 +2321,11 @@ impl InstallQueue {
                         self.end_job_locked(
                             &mut g,
                             idx,
-                            if uncertain { "needs_attention" } else { "failed" },
+                            if uncertain {
+                                "needs_attention"
+                            } else {
+                                "failed"
+                            },
                             &e.message,
                         );
                         false
@@ -2215,13 +2392,17 @@ fn safe_remove_child(root: &Path, child: &Path) -> Result<(), String> {
 
 pub fn redact_emails(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for token in text.split_inclusive(|c: char| c.is_whitespace() || c == ',' || c == ';' || c == '"' || c == '\'') {
+    for token in text.split_inclusive(|c: char| {
+        c.is_whitespace() || c == ',' || c == ';' || c == '"' || c == '\''
+    }) {
         if let Some(at) = token.find('@') {
             if at > 0 && token[at + 1..].contains('.') {
                 let trailing = token
                     .chars()
                     .rev()
-                    .take_while(|c| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']'))
+                    .take_while(|c| {
+                        c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'' | ')' | ']')
+                    })
                     .collect::<String>();
                 let tail: String = trailing.chars().rev().collect();
                 out.push_str("[账户]");
@@ -2266,7 +2447,9 @@ fn parse_renewal_records(path: &Path) -> Vec<Value> {
             .unwrap_or(false);
         let count = block
             .iter()
-            .filter(|x| x.contains("installed on the phone") || x.contains("installato sul telefono"))
+            .filter(|x| {
+                x.contains("installed on the phone") || x.contains("installato sul telefono")
+            })
             .count();
         let diag_lines: Vec<String> = block
             .iter()
@@ -2349,13 +2532,13 @@ mod tests {
                 "account_ref": "saved-default",
                 "network_mode": "manual",
                 "device_port": 49152,
-                "device_address": "10.66.66.4:49152",
+                "device_address": "10.0.0.42:49152",
                 "retry_after": 0,
                 "devices": [{
-                    "id": "9ddda1c58664de8bb0ba2e22",
+                    "id": "1234567890abcdef12345678",
                     "udid": "00008130-TESTUDID",
-                    "addresses": ["192.168.31.191:49152", "10.66.66.4:49152"],
-                    "name": "sun-ipad",
+                    "addresses": ["192.168.1.42:49152", "10.0.0.42:49152"],
+                    "name": "test-tablet",
                     "model": "iPad16,2",
                     "os": "27.0",
                     "last_seen": 1796493279,
@@ -2363,7 +2546,7 @@ mod tests {
                     "name_source": "router",
                     "alias": ""
                 }],
-                "default_device_id": "9ddda1c58664de8bb0ba2e22"
+                "default_device_id": "1234567890abcdef12345678"
             },
             "device": {},
             "jobs": [],
@@ -2404,15 +2587,98 @@ mod tests {
         assert!(q.verify_upload_ticket(&ticket, &job_id));
         assert!(!q.verify_upload_ticket(&ticket, "00000000000000000000000000000000"));
 
-        let c1 = q.chunk_raw(&job_id, 0, &payload[..(4 * MIB) as usize]).unwrap();
+        let c1 = q
+            .chunk_raw(&job_id, 0, &payload[..(4 * MIB) as usize])
+            .unwrap();
         assert_eq!(c1["received"].as_u64(), Some(4 * MIB));
+        let retry = q
+            .chunk_raw(&job_id, 0, &payload[..(4 * MIB) as usize])
+            .unwrap();
+        assert_eq!(retry["replayed"], true);
+        assert!(q
+            .chunk_raw(&job_id, 0, &vec![0u8; (4 * MIB) as usize])
+            .is_err());
+        assert!(q
+            .chunk_raw(&job_id, 1, &payload[..(4 * MIB) as usize])
+            .is_err());
         let c2 = q
             .chunk_raw(&job_id, 4 * MIB, &payload[(4 * MIB) as usize..])
             .unwrap();
         assert_eq!(c2["received"].as_u64(), Some(5 * MIB));
 
-        let written = fs::read(dir.join("manager/temporary").join(&job_id).join("original.ipa")).unwrap();
+        let written = fs::read(
+            dir.join("manager/temporary")
+                .join(&job_id)
+                .join("original.ipa"),
+        )
+        .unwrap();
         assert_eq!(written.len(), payload.len());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod regression_tests {
+    use super::*;
+    fn setup() -> (PathBuf, Arc<InstallQueue>) {
+        let dir = std::env::temp_dir().join(format!("airdock-q-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let q = InstallQueue::open(&dir, Arc::new(tokio::sync::Mutex::new(())));
+        (dir, q)
+    }
+    #[test]
+    fn expiring_two_jobs_never_removes_a_third_valid_upload() {
+        let (dir, q) = setup();
+        {
+            let mut g = q.inner.lock().unwrap();
+            for (id, delta) in [("a", -50.), ("b", -10.), ("c", 900.)] {
+                fs::create_dir(q.temp.join(id)).unwrap();
+                fs::write(q.temp.join(id).join("original.ipa"), id).unwrap();
+                g.jobs
+                    .push(json!({"id":id,"state":"waiting","expires":now_f64()+delta}));
+            }
+        }
+        q.reap();
+        let disk: ManagerDiskState = serde_json::from_slice(&fs::read(&q.file).unwrap()).unwrap();
+        assert_eq!(disk.jobs.len(), 3);
+        for j in &disk.jobs {
+            let id = j["id"].as_str().unwrap();
+            let survives = id == "c";
+            assert_eq!(q.temp.join(id).join("original.ipa").exists(), survives);
+            assert_eq!(j["state"], if survives { "waiting" } else { "expired" });
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn preserve_new_completions_when_history_is_full() {
+        let (dir, q) = setup();
+        let mut g = q.inner.lock().unwrap();
+        g.jobs.push(json!({"state":"waiting","id":"new"}));
+        for i in (0..100).rev() {
+            g.jobs
+                .push(json!({"id":i.to_string(),"state":"installed","finished":i+1}));
+        }
+        q.end_job_locked(&mut g, 0, "installed", "verified");
+        assert_eq!(g.jobs.len(), 100);
+        assert_eq!(g.jobs[0]["id"], "new");
+        assert!(!g.jobs.iter().any(|j| j["id"] == "0"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn cancellation_returns_the_requested_job_after_reordering() {
+        let (dir, q) = setup();
+        let begin = || {
+            q.preflight(&json!({"filename":"file.ipa","size":512}))
+                .unwrap()
+        };
+        let first = begin();
+        let second = begin();
+        let id = first["job"]["id"].as_str().unwrap();
+        let value = q.action("manager/cancel", &json!({"id":id})).unwrap();
+        assert_eq!(value["job"]["id"], id);
+        assert_eq!(value["job"]["state"], "cancelled");
+        assert!(!q.verify_upload_ticket(first["upload_ticket"].as_str().unwrap(), id));
+        assert!(q.temp.join(second["job"]["id"].as_str().unwrap()).exists());
+        fs::remove_dir_all(dir).unwrap();
     }
 }

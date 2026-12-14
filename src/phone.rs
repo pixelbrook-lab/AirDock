@@ -35,6 +35,29 @@ pub struct PhoneLink {
     _keep: Vec<Box<dyn Any + Send>>,
 }
 
+/// Entitlements are used in memory to check the scope of profile-only recovery.
+/// Do not persist the device's list of unrelated software.
+pub async fn installed_apps(
+    link: &mut PhoneLink,
+) -> Result<std::collections::HashMap<String, plist::Value>, String> {
+    use idevice::installation_proxy::InstallationProxyClient;
+    let mut client = InstallationProxyClient::connect_rsd(&mut link.adapter, &mut link.hs)
+        .await
+        .map_err(dbg)?;
+    let options: plist::Value = plist::from_bytes(br#"<plist version="1.0"><dict><key>ApplicationType</key><string>User</string><key>ReturnAttributes</key><array><string>CFBundleIdentifier</string><string>CFBundleShortVersionString</string><string>CFBundleVersion</string><string>Entitlements</string><string>TeamIdentifier</string><string>ProfileValidated</string></array></dict></plist>"#).map_err(dbg)?;
+    let mut result = std::collections::HashMap::new();
+    for app in client.browse(Some(options)).await.map_err(dbg)? {
+        if let Some(id) = app
+            .as_dictionary()
+            .and_then(|d| d.get("CFBundleIdentifier"))
+            .and_then(|v| v.as_string())
+        {
+            result.insert(id.to_owned(), app);
+        }
+    }
+    Ok(result)
+}
+
 /// Query the installation database, not leftover provisioning profiles.
 pub async fn installed_bundle_ids(link: &mut PhoneLink) -> Result<std::collections::HashSet<String>, String> {
     use idevice::installation_proxy::InstallationProxyClient;
@@ -343,6 +366,8 @@ pub async fn pair_usb(out: &str) -> Result<(), String> {
         .await
         .map_err(dbg)?;
     pf.write_to_file(out).await.map_err(dbg)?;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(out,std::fs::Permissions::from_mode(0o600)).map_err(dbg)?;
     Ok(())
 }
 

@@ -537,6 +537,7 @@ pub async fn install_bundle_inproc(
             }
         }
     }
+    let mut signed_members = serde_json::Map::new();
     let bundles = app.bundle.collect_bundles_sorted();
     for b in &bundles {
         let mut settings = sign::signing_settings(&cert).map_err(phone::dbg)?;
@@ -585,6 +586,9 @@ pub async fn install_bundle_inproc(
                         "profile_download_failed".to_string()
                     })? };
                 let profile_bytes: &[u8] = profile.encoded_profile.as_ref();
+                if let Some(member) = crate::inventory::signed_member(profile_bytes) {
+                    signed_members.insert(bid.to_string(), json!(member));
+                }
                 if wants_high_mem {
                     on_event(json!({
                         "event": "info",
@@ -669,7 +673,7 @@ pub async fn install_bundle_inproc(
     let installed = app_info(&mut l, &id)
         .await?
         .ok_or("installed_app_not_found")?;
-    Ok(json!({"event": "installed", "app": installed, "team": team.team_id}))
+    Ok(json!({"event": "installed", "app": installed, "team": team.team_id, "signed_members": signed_members}))
 }
 
 #[cfg(test)]
@@ -770,110 +774,133 @@ pub async fn inspect_device_inproc(
 ) -> Result<Value, String> {
     let _operation = crate::device_lock::acquire()?;
     let mut l = link_with(addr, opts).await?;
-    let account = apple::read_account(Path::new("."));
-    let team = account.as_ref().and_then(|a| a.team_id.as_deref());
-    let mut profiles = crate::phone_profiles(&mut l).await?;
-    let installed = phone::installed_bundle_ids(&mut l).await?;
-    crate::profile::retain_installed_main(&mut profiles, &installed);
-    let epoch = |d: Option<plist::Date>| {
-        d.and_then(|v| {
-            std::time::SystemTime::from(v)
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()
-        })
-        .map(|v| v.as_secs())
-    };
-    let apps: Vec<Value> = crate::profile::latest_by_bundle(
-        profiles
-            .iter()
-            .filter(|p| p.team_id.as_deref() == team && team.is_some()),
-    )
-    .into_iter()
-    .map(|p| {
-        json!({
-            "bundle": p.bundle_id,
-            "label": p.bundle_id.as_deref().unwrap_or("").strip_suffix(&format!(".{}", team.unwrap_or(""))).unwrap_or(p.bundle_id.as_deref().unwrap_or("")),
-            "created": epoch(p.created),
-            "expires_at": epoch(p.expires),
-            "expires": p.expires_text(),
-            "days": p.days_left(),
-        })
-    })
-    .collect();
-    Ok(json!({
-        "event": "inspection",
-        "device": {
-            "udid": prop(&l, "UniqueDeviceID"),
-            "model": prop(&l, "ProductType"),
-            "name": prop(&l, "DeviceName"),
-            "os": prop(&l, "ProductVersion"),
-        },
-        "apps": apps,
-    }))
+    inspect_link(&mut l, true).await
+}
+
+/// Keep command-line inspection read-only. The daemon persists verified observations.
+pub(crate) async fn inspect_link(l: &mut phone::PhoneLink, persist: bool) -> Result<Value, String> {
+    let dir = Path::new(".");
+    let device = device_json(l, None);
+    let udid = device["udid"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or("device_identity_missing")?;
+    let account = apple::read_account(dir);
+    let team = account
+        .as_ref()
+        .and_then(|a| a.team_id.as_deref())
+        .unwrap_or("");
+    let raw = l.misagent.copy_all().await.map_err(phone::dbg)?;
+    let profiles: Vec<_> = raw
+        .iter()
+        .filter_map(|b| crate::profile::parse(b))
+        .collect();
+    let installed = phone::installed_apps(l).await?;
+    let mut db = crate::inventory::Inventory::read(dir)?;
+    let before = db.clone();
+    if let Ok(bytes) = std::fs::read(dir.join("manager/manager.json")) {
+        if let Ok(old) = serde_json::from_slice::<Value>(&bytes) {
+            for j in old["jobs"].as_array().into_iter().flatten() {
+                db.import_job(j);
+            }
+        }
+    }
+    let apps = db.reconcile(udid, team, &installed, &profiles, crate::config::now_secs());
+    if persist && before != db {
+        db.save(dir)?;
+    }
+    Ok(json!({"event":"inspection","device":device,"apps":apps,
+        "profiles_total":raw.len(),"unparsed_profiles":raw.len()-profiles.len()}))
 }
 
 pub async fn inspect_device(addr: Option<SocketAddr>) -> Result<(), String> {
-    event(inspect_device_inproc(addr, &phone::ConnectOptions::from_env()).await?);
+    let _operation = crate::device_lock::acquire()?;
+    let mut l = link_with(addr, &phone::ConnectOptions::from_env()).await?;
+    event(inspect_link(&mut l, false).await?);
     Ok(())
 }
 
 pub async fn renew_device_inproc(
     addr: Option<SocketAddr>,
     opts: &phone::ConnectOptions,
-    mut on_line: impl FnMut(&str) + Send,
+    selected: Option<&std::collections::HashSet<String>>,
+    mut say: impl FnMut(&str) + Send,
 ) -> Result<Value, String> {
-    let mut lines = Vec::new();
-    let mut emit_line = |s: &str| {
-        lines.push(s.to_string());
-        on_line(s);
-    };
-    emit_line("Connecting to the phone...");
-    let result = renew_device_inner(addr, opts, &mut emit_line).await;
-    if let Err(ref error) = result {
-        lines.push(format!("Error: {error}"));
-        crate::web::append_log(&lines, false);
+    let before = inspect_device_inproc(addr, opts).await?;
+    let rows = before["apps"].as_array().ok_or("no_installed_apps")?;
+    let targets: std::collections::HashSet<String> = rows
+        .iter()
+        .filter(|a| !crate::inventory::blocked(a))
+        .filter_map(|a| a["bundle"].as_str())
+        .filter(|id| selected.is_none_or(|set| set.contains(*id)))
+        .map(String::from)
+        .collect();
+    if targets.is_empty() || selected.is_some_and(|s| s != &targets) {
+        return Err("renewal_targets_changed".into());
     }
-    result
+    let mut pinned = opts.clone();
+    pinned.expected_udid = before["device"]["udid"].as_str().map(String::from);
+    crate::cmd_renew_with(addr, &pinned, false, true, 3, Some(&targets), &mut say).await?;
+    say("Final check on the phone:");
+    let after = inspect_device_inproc(addr, &pinned).await?;
+    let actual = after["apps"]
+        .as_array()
+        .ok_or("renewal_verification_failed")?;
+    if !verify_selection(rows, actual, &targets) {
+        return Err("renewal_verification_failed".into());
+    }
+    let incomplete = crate::inventory::problems(actual);
+    Ok(
+        json!({"event":"renewal","verified":incomplete==0,"updated":targets.len(),"incomplete":incomplete,
+        "apps":actual,"profiles_total":after["profiles_total"]}),
+    )
+}
+
+pub(crate) fn verify_selection(
+    before: &[Value],
+    after: &[Value],
+    selected: &std::collections::HashSet<String>,
+) -> bool {
+    !selected.is_empty()
+        && selected.iter().all(|id| {
+            let Some(old) = before.iter().find(|a| a["bundle"] == *id) else {
+                return false;
+            };
+            let Some(new) = after.iter().find(|a| a["bundle"] == *id) else {
+                return false;
+            };
+            let extended = |x: &Value, y: &Value| {
+                y["expires_at"]
+                    .as_u64()
+                    .zip(x["expires_at"].as_u64())
+                    .is_some_and(|(n, o)| n > o)
+            };
+            new["status"] == "valid"
+                && extended(old, new)
+                && old["members"].as_array().is_some_and(|members| {
+                    !members.is_empty()
+                        && members.iter().all(|p| {
+                            new["members"].as_array().is_some_and(|updated| {
+                                updated
+                                    .iter()
+                                    .any(|q| p["bundle"] == q["bundle"] && extended(p, q))
+                            })
+                        })
+                })
+        })
 }
 
 pub async fn renew_device(addr: Option<SocketAddr>) -> Result<(), String> {
-    let res = renew_device_inproc(addr, &phone::ConnectOptions::from_env(), |s| {
+    let res = renew_device_inproc(addr, &phone::ConnectOptions::from_env(), None, |s| {
         event(renewal_progress_event(s));
     })
     .await?;
+    let partial = res["verified"] != true;
     event(res);
+    if partial {
+        return Err("renewal_partial_missing_profiles".into());
+    }
     Ok(())
-}
-
-async fn renew_device_inner(
-    addr: Option<SocketAddr>,
-    opts: &phone::ConnectOptions,
-    say: &mut (dyn FnMut(&str) + Send),
-) -> Result<Value, String> {
-    let before = inspect_device_inproc(addr, opts).await?;
-    if before["apps"].as_array().is_none_or(|a| a.is_empty()) {
-        return Err("no_installed_apps".into());
-    }
-    crate::cmd_renew_with(addr, opts, false, true, 3, say).await?;
-    say("Final check on the phone:");
-    let after = inspect_device_inproc(addr, opts).await?;
-    let verified = before["apps"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|old| {
-            after["apps"].as_array().unwrap().iter().any(|new| {
-                old["bundle"] == new["bundle"]
-                    && new["expires_at"]
-                        .as_u64()
-                        .zip(old["expires_at"].as_u64())
-                        .is_some_and(|(n, o)| n > o)
-            })
-        });
-    if !verified {
-        return Err("renewal_verification_failed".into());
-    }
-    Ok(json!({"event": "renewal", "verified": true, "apps": after["apps"]}))
 }
 
 #[cfg(test)]
@@ -890,5 +917,27 @@ mod renewal_progress_tests {
     fn progress_payload_is_bounded_without_splitting_unicode() {
         let value=renewal_progress_event(&"签".repeat(3000));
         assert_eq!(value["line"].as_str().unwrap().chars().count(),2000);
+    }
+}
+
+#[cfg(test)]
+mod selected_tests {
+    use super::*;
+    #[test]
+    fn verifies_each_selected_member_only_and_requires_real_progress() {
+        let row = |host: &str, x: u64, y: u64| json!({"bundle":host,"status":"valid","expires_at":x.min(y),"members":[{"bundle":host,"expires_at":x},{"bundle":format!("{host}.widget"),"expires_at":y}]});
+        let before = vec![row("one", 100, 120), row("other", 500, 500)];
+        let mut after = vec![row("one", 600, 120), row("other", 500, 500)];
+        let select = std::collections::HashSet::from(["one".into()]);
+        assert!(!verify_selection(&before, &after, &select));
+        after[0] = row("one", 600, 605);
+        assert!(verify_selection(&before, &after, &select));
+        after[0]["members"].as_array_mut().unwrap().pop();
+        assert!(!verify_selection(&before, &after, &select));
+        assert!(!verify_selection(
+            &before,
+            &after,
+            &std::collections::HashSet::new()
+        ));
     }
 }

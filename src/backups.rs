@@ -11,7 +11,7 @@ use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::{atomic_write_json, now_f64, now_secs};
@@ -105,6 +105,7 @@ struct Inner {
     warning: Option<String>,
     clock_anchor_wall: f64,
     clock_anchor_mono: Instant,
+    view_cache: Option<(Instant, Vec<ScannedBatch>)>,
 }
 
 pub struct ProfileBackups {
@@ -143,6 +144,7 @@ impl ProfileBackups {
                 warning,
                 clock_anchor_wall: now_f64(),
                 clock_anchor_mono: Instant::now(),
+                view_cache: None,
             }),
         }
     }
@@ -157,11 +159,13 @@ impl ProfileBackups {
     }
 
     pub fn finish(&self, token: &BackupBeginToken, ok: bool) -> Result<(), String> {
+        let mut added = false;
         {
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let rows = self.scan_locked(&g.state)?;
             for row in rows {
                 if !token.ids.contains(&row.id) && row.device == token.device {
+                    added = true;
                     g.state.batches.insert(
                         row.id,
                         BatchMeta {
@@ -176,9 +180,12 @@ impl ProfileBackups {
                     );
                 }
             }
-            self.save_locked(&mut g.state)?;
+            g.view_cache = None;
+            if added {
+                self.save_locked(&mut g.state)?;
+            }
         }
-        if ok {
+        if ok && added {
             let _ = self.prune(None);
         }
         Ok(())
@@ -200,8 +207,19 @@ impl ProfileBackups {
     }
 
     pub fn view(&self, device_names: &HashMap<String, String>) -> Value {
-        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows = match self.scan_locked(&g.state) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // Cache read-only presentation only. Every destructive action rescans disk.
+        let cached = g
+            .view_cache
+            .as_ref()
+            .filter(|(t, _)| t.elapsed().as_secs() < 45)
+            .map(|(_, r)| r.clone());
+        let mut rows = match cached.map(Ok).unwrap_or_else(|| {
+            self.scan_locked(&g.state).map(|r| {
+                g.view_cache = Some((Instant::now(), r.clone()));
+                r
+            })
+        }) {
             Ok(r) => r,
             Err(_) => {
                 return json!({
@@ -268,6 +286,7 @@ impl ProfileBackups {
     pub fn prune(&self, selected: Option<&[String]>) -> Result<Value, String> {
         let _dev_lock = self.try_device_exclusion()?;
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.view_cache = None;
         let mut rows = self.scan_locked(&g.state)?;
         if !is_time_ok(&g, &rows) {
             return Err("backup_clock_unreliable".into());
@@ -307,7 +326,10 @@ impl ProfileBackups {
             if let Ok(devs) = fs::read_dir(&self.root) {
                 for dev in devs.flatten() {
                     let p = dev.path();
-                    if is_symlink(&p) || !p.is_dir() || !safe_token(dev.file_name().to_str().unwrap_or("")) {
+                    if is_symlink(&p)
+                        || !p.is_dir()
+                        || !safe_token(dev.file_name().to_str().unwrap_or(""))
+                    {
                         continue;
                     }
                     if let Ok(entries) = fs::read_dir(&p) {
@@ -350,6 +372,14 @@ impl ProfileBackups {
     }
 
     pub fn action(&self, act: &str, body: &Value) -> Result<Value, String> {
+        let result = self.action_inner(act, body);
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .view_cache = None;
+        result
+    }
+    fn action_inner(&self, act: &str, body: &Value) -> Result<Value, String> {
         match act {
             "settings" => {
                 let count = body
@@ -379,10 +409,13 @@ impl ProfileBackups {
                 Ok(json!({"saved": true}))
             }
             "prune" => {
-                let ids: Option<Vec<String>> = body
-                    .get("ids")
-                    .and_then(Value::as_array)
-                    .map(|arr| arr.iter().filter_map(Value::as_str).map(String::from).collect());
+                let ids: Option<Vec<String>> =
+                    body.get("ids").and_then(Value::as_array).map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(String::from)
+                            .collect()
+                    });
                 self.prune(ids.as_deref())
             }
             "confirm" | "release" => {
@@ -480,7 +513,8 @@ impl ProfileBackups {
             for batch_ent in batch_iter.flatten() {
                 let batch_path = batch_ent.path();
                 let batch_name = batch_ent.file_name().to_string_lossy().into_owned();
-                if is_symlink(&batch_path) || !batch_path.is_dir() || !valid_batch_name(&batch_name) {
+                if is_symlink(&batch_path) || !batch_path.is_dir() || !valid_batch_name(&batch_name)
+                {
                     continue;
                 }
                 let key = format!("{dev_name}/{batch_name}");
@@ -544,10 +578,9 @@ fn validate_batch_dir(
     if is_symlink(&manifest_path) {
         return Err("symlink".into());
     }
-    let manifest: Value = serde_json::from_str(
-        &fs::read_to_string(&manifest_path).map_err(|_| "manifest")?,
-    )
-    .map_err(|_| "manifest")?;
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(&manifest_path).map_err(|_| "manifest")?)
+            .map_err(|_| "manifest")?;
     let udid = manifest.get("udid").and_then(Value::as_str).unwrap_or("");
     let team = manifest.get("team").and_then(Value::as_str).unwrap_or("");
     let profiles = manifest
@@ -574,7 +607,11 @@ fn validate_batch_dir(
             return Err("profile".into());
         }
         let expected_name = format!("{kind}-{uuid}.mobileprovision");
-        if file != expected_name || p_team != team || bundle.is_empty() || !uuids.insert(uuid.into()) {
+        if file != expected_name
+            || p_team != team
+            || bundle.is_empty()
+            || !uuids.insert(uuid.into())
+        {
             return Err("scope".into());
         }
         expected.insert(expected_name.clone());
@@ -590,7 +627,11 @@ fn validate_batch_dir(
         {
             return Err("profile_scope".into());
         }
-        scopes.insert((device_name.to_string(), team.to_string(), bundle.to_string()));
+        scopes.insert((
+            device_name.to_string(),
+            team.to_string(),
+            bundle.to_string(),
+        ));
         if kind == "keep" {
             let exp_ts = parsed
                 .expires
@@ -713,9 +754,7 @@ fn compute_candidates(
 }
 
 fn safe_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 80
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 fn valid_batch_name(s: &str) -> bool {

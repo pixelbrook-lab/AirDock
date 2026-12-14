@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::config::{atomic_write_json, now_f64};
@@ -52,7 +52,12 @@ impl DeviceRow {
     }
 
     pub fn to_public(&self, now: f64, observed_online: Option<bool>) -> Value {
-        let online = observed_online.unwrap_or_else(|| now - self.last_seen < 150.0);
+        let fresh = (0.0..=300.0).contains(&(now - self.last_seen));
+        let online = if fresh {
+            Some(observed_online.unwrap_or(true))
+        } else {
+            None
+        };
         json!({
             "id": self.id,
             "addresses": self.addresses,
@@ -155,7 +160,11 @@ pub fn pairing_files(data_dir: &Path) -> Vec<String> {
                 .map(|m| m.is_file() && !m.file_type().is_symlink())
                 .unwrap_or(false)
         })
-        .filter(|p| fs::canonicalize(p).map(|c| c.starts_with(&root)).unwrap_or(false))
+        .filter(|p| {
+            fs::canonicalize(p)
+                .map(|c| c.starts_with(&root))
+                .unwrap_or(false)
+        })
         .map(|p| p.to_string_lossy().into_owned())
         .collect()
 }
@@ -217,7 +226,11 @@ pub fn remember_device(
     if !model.is_empty() {
         row.model = model.clone();
     }
-    if let Some(os) = device.get("os").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(os) = device
+        .get("os")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
         row.os = os.to_string();
     }
     if !incoming_name.is_empty() && incoming_name != model {
@@ -374,20 +387,36 @@ mod tests {
 
     #[test]
     fn parse_wg_single_host_peers_only() {
-        let allowed = "wg0 peerA 10.66.66.4/32,10.66.66.0/24\nwg0 peerB 0.0.0.0/0";
+        let allowed = "wg0 peerA 10.0.0.42/32,10.0.0.0/24\nwg0 peerB 0.0.0.0/0";
         let ports = "wg0 51820\n";
         let handshakes = "wg0 peerA 1796000000\n";
         let rows = parse_wg_rows(allowed, ports, handshakes, 49152);
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].address, "10.66.66.4:49152");
+        assert_eq!(rows[0].address, "10.0.0.42:49152");
         assert_eq!(rows[0].wg_port, Some(51820));
         assert_eq!(rows[0].handshake, 1796000000);
     }
 
     #[test]
     fn valid_address_checks_socket_addr() {
-        assert!(valid_address("192.168.31.191:49152"));
+        assert!(valid_address("192.168.1.42:49152"));
         assert!(valid_address("[fd00::1]:49152"));
         assert!(!valid_address("not-an-ip"));
+    }
+}
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::DeviceRow;
+    #[test]
+    fn old_reachability_is_unknown_until_a_new_observation() {
+        let row = DeviceRow {
+            last_seen: 100.,
+            ..Default::default()
+        };
+        assert!(row.to_public(410., Some(true))["online"].is_null());
+        assert!(row.to_public(410., Some(false))["online"].is_null());
+        assert_eq!(row.to_public(105., Some(true))["online"], true);
+        assert_eq!(row.to_public(105., Some(false))["online"], false);
     }
 }
