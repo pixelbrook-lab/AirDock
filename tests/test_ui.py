@@ -136,6 +136,7 @@ def test(p, width, height, proxy):
     seen = []
     errors = []
     calls = []
+    auto_actions = []
     page = p.new_page(
         viewport={"width": width, "height": height},
         timezone_id="Asia/Taipei",
@@ -156,10 +157,38 @@ def test(p, width, height, proxy):
             )
         if url == prefix + "/api/state":
             return route.fulfill(json=state)
+        if url == prefix + "/api/jit/auto-settings":
+            body = req.post_data_json
+            auto_actions.append(body)
+            assert body["device_id"] == "d" and body["bundle_id"] == "test.keyboard"
+            auto = state["jit"].setdefault("automation", {"rules": []})
+            if body.get("issue_token"):
+                auto["rules"][0]["token_configured"] = True
+                return route.fulfill(
+                    json={
+                        "ok": True,
+                        "token": "a" * 64,
+                        "endpoint": "http://example.invalid/api/jit/auto",
+                    }
+                )
+            auto["rules"] = (
+                []
+                if body["mode"] == "off"
+                else [
+                    {
+                        **body,
+                        "status": "armed",
+                        "updated": state["now"],
+                        "message": "等待启动",
+                    }
+                ]
+            )
+            return route.fulfill(json={"ok": True})
         if url == prefix + "/api/renew":
             seen.append(req.post_data_json)
             return route.fulfill(json={"ok": True})
         if url == prefix + "/api/manager/preflight":
+            assert req.post_data_json["monitor_jit"] is False
             calls.append("start")
             return route.fulfill(
                 json={
@@ -205,6 +234,46 @@ def test(p, width, height, proxy):
             == 1797187579
         )
         assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
+        assert not page.locator("#install-jit").is_checked()
+        page.locator("#smart-jit > summary").click()
+        choices = page.locator("#smart-jit-list select")
+        assert choices.count() == 3
+        assert all(choices.nth(i).input_value() == "off" for i in range(3))
+        assert not choices.first.is_disabled() and choices.nth(1).is_disabled()
+        first = page.locator("#smart-jit-list li").first
+        save = first.get_by_text("保存", exact=True)
+        choices.first.select_option("shortcut")
+        page.evaluate("refresh()")
+        assert choices.first.input_value() == "shortcut"
+        assert not auto_actions
+        save.click()
+        page.wait_for_function(
+            "!smartSaving && document.querySelector('#smart-jit-list li').dataset.mode==='shortcut'"
+        )
+        first.get_by_text("生成自动化参数", exact=True).click()
+        page.wait_for_function(
+            "!smartSaving && !document.getElementById('smart-jit-guide').hidden"
+        )
+        assert (
+            "X-AirDock-Auto-Token" in page.locator("#smart-jit-values").text_content()
+        )
+        assert "test.keyboard" in page.locator("#smart-jit-values").text_content()
+        assert "/api/jit/auto" in page.locator("#smart-jit-values").text_content()
+        assert page.evaluate("document.documentElement.scrollWidth<=innerWidth+1")
+        page.locator("#smart-jit-hide").click()
+        assert page.locator("#smart-jit-values").text_content() == ""
+        for choice in ["monitor", "off"]:
+            choices.first.select_option(choice)
+            save.click()
+            page.wait_for_function(
+                "mode=>!smartSaving && document.querySelector('#smart-jit-list li').dataset.mode===mode",
+                arg=choice,
+            )
+            assert auto_actions[-1]["mode"] == choice
+        assert len(auto_actions) == 4 and auto_actions[1]["issue_token"]
+        assert page.locator("#smart-jit-count").text_content() == "全部关闭"
+        assert not seen
+        page.locator("#smart-jit > summary").click()
         page.get_by_text("补签此应用", exact=True).first.click()
         page.wait_for_function("!renewSubmitting")
         assert seen[-1] == {"mode": "repair", "bundle": "test.reader"}

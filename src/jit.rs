@@ -963,3 +963,229 @@ mod tests {
         assert!(!should_use_cryptex_ddi("", false));
     }
 }
+
+/// A paired-device session that can only operate on the existing process of
+/// an approved bundle. There is deliberately no fallback to launch_app here.
+type Remote = RemoteServerClient<Box<dyn idevice::ReadWrite + 'static>>;
+pub(crate) struct ExistingSession {
+    link: PhoneLink,
+    remote: Remote,
+}
+
+fn parse_pid(reply: Option<plist::Value>) -> Result<Option<u64>, String> {
+    match reply {
+        Some(plist::Value::Integer(v)) => match v.as_signed() {
+            Some(0 | -1) => Ok(None),
+            Some(n) if (2..=i32::MAX as i64).contains(&n) => Ok(Some(n as u64)),
+            _ => Err("pid_invalid".into()),
+        },
+        _ => Err("pid_lookup_unavailable".into()),
+    }
+}
+
+impl ExistingSession {
+    pub async fn connect(
+        targets: Vec<(SocketAddr, ConnectOptions)>,
+        ddi_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        if targets.is_empty()
+            || targets.iter().any(|(_, o)| {
+                !o.strict_target || o.expected_udid.as_deref().is_none_or(str::is_empty)
+            })
+        {
+            return Err("not_paired".into());
+        }
+        // Prefer the most recently verified route. A healthy LAN connection
+        // should never wait for a stale VPN address on every poll.
+        let mut found = None;
+        for (addr, opts) in targets {
+            if let Ok(Ok(link)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                phone::connect_with(addr, PAIRING_FILE, &opts),
+            )
+            .await
+            {
+                found = Some((addr, opts, link));
+                break;
+            }
+        }
+        let (addr, opts, link) = found.ok_or("offline")?;
+        let expected = opts.expected_udid.clone().ok_or("not_paired")?;
+        let mut link = if let Some(dir) = ddi_dir {
+            ensure_ddi_and_services(addr, opts, link, dir)
+                .await
+                .map_err(|_| "ddi_unavailable")?
+                .0
+        } else {
+            if !has_jit_services(&link) {
+                return Err("ddi_unavailable".into());
+            }
+            link
+        };
+        if prop(&link, "UniqueDeviceID") != expected {
+            return Err("identity_changed".into());
+        }
+        let mut remote = Remote::connect_rsd(&mut link.adapter, &mut link.hs)
+            .await
+            .map_err(|_| "dvt_unavailable")?;
+        remote
+            .read_message(0)
+            .await
+            .map_err(|_| "dvt_unavailable")?;
+        Ok(Self { link, remote })
+    }
+
+    /// Resolve the exact application identifier. Never guess from a process
+    /// name, foreground status, user input PID or a partial bundle match.
+    pub async fn running_pid(&mut self, bundle: &str) -> Result<Option<u64>, String> {
+        use idevice::dvt::message::AuxValue;
+        validate_bundle_id(bundle)?;
+        let mut pc = self
+            .remote
+            .make_channel("com.apple.instruments.server.services.processcontrol")
+            .await
+            .map_err(|_| "pid_lookup_unavailable")?;
+        pc.call_method(
+            Some("processIdentifierForBundleIdentifier:"),
+            Some(vec![AuxValue::archived_value(bundle.to_owned())]),
+            true,
+        )
+        .await
+        .map_err(|_| "pid_lookup_unavailable")?;
+        let msg = pc
+            .read_message()
+            .await
+            .map_err(|_| "pid_lookup_unavailable")?;
+        parse_pid(msg.data)
+    }
+
+    /// Recheck installation identity and developer signing on the device just
+    /// before attaching. A stale install receipt cannot authorize another app.
+    pub async fn check_application(
+        &mut self,
+        record: &crate::inventory::Entry,
+    ) -> Result<(), String> {
+        if prop(&self.link, "UniqueDeviceID") != record.device {
+            return Err("identity_changed".into());
+        }
+        let apps = phone::installed_apps(&mut self.link)
+            .await
+            .map_err(|_| "device_query_failed")?;
+        let app = apps.get(&record.bundle).ok_or("app_missing")?;
+        if !record.matches_version(app) {
+            return Err("app_changed".into());
+        }
+        let ent = crate::inventory::entitlements(app).ok_or("developer_profile_required")?;
+        let identity = format!("{}.{}", record.team, record.bundle);
+        if ent
+            .get("application-identifier")
+            .and_then(|e| e.as_string())
+            != Some(identity.as_str())
+            || ent.get("get-task-allow").and_then(|e| e.as_boolean()) != Some(true)
+        {
+            return Err("developer_profile_required".into());
+        }
+        let profiles = crate::phone_profiles(&mut self.link)
+            .await
+            .map_err(|_| "device_query_failed")?;
+        if !profiles.iter().any(|p| {
+            p.bundle_id.as_deref() == Some(record.bundle.as_str())
+                && p.team_id.as_deref() == Some(record.team.as_str())
+                && p.expires
+                    .is_some_and(|d| std::time::SystemTime::from(d) > std::time::SystemTime::now())
+        }) {
+            return Err("developer_profile_required".into());
+        }
+        Ok(())
+    }
+
+    pub async fn attach_existing(
+        &mut self,
+        bundle: &str,
+        expected: u64,
+        accept: impl FnOnce() -> bool,
+    ) -> Result<AutoOutcome, String> {
+        let mut dp = tokio::time::timeout(
+            Duration::from_secs(8),
+            DebugProxyClient::<Box<dyn idevice::ReadWrite + 'static>>::connect_rsd(
+                &mut self.link.adapter,
+                &mut self.link.hs,
+            ),
+        )
+        .await
+        .map_err(|_| "debug_unavailable")?
+        .map_err(|_| "debug_unavailable")?;
+        let actual = tokio::time::timeout(Duration::from_secs(4), self.running_pid(bundle))
+            .await
+            .map_err(|_| "pid_lookup_unavailable")??;
+        if actual != Some(expected) {
+            return Err("process_changed".into());
+        }
+        if !accept() {
+            return Err("cancelled".into());
+        }
+        // Reuse the normal AirDock handshake. An ambiguous result must not
+        // lead to a second attach on the same live process.
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(45),
+            run_txm_gdb_handshake(&mut dp, expected, Duration::from_secs(12)),
+        )
+        .await;
+        let Ok(Ok(outcome)) = outcome else {
+            let _ = safe_detach(&mut dp).await;
+            return Ok(AutoOutcome::Unconfirmed);
+        };
+        Ok(classify_auto(&outcome))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoOutcome {
+    Verified,
+    Classic,
+    Unconfirmed,
+}
+
+fn classify_auto(o: &HandshakeOutcome) -> AutoOutcome {
+    if !o.detached {
+        return AutoOutcome::Unconfirmed;
+    }
+    if o.mode == "txm_brk_f00d" && o.pages_prepared > 0 && o.regions_prepared > 0 {
+        AutoOutcome::Verified
+    } else if o.mode == "classic_attach_detach" {
+        AutoOutcome::Classic
+    } else {
+        AutoOutcome::Unconfirmed
+    }
+}
+
+#[cfg(test)]
+mod existing_tests {
+    use super::*;
+    #[test]
+    fn accept_only_positive_app_process_identifiers() {
+        assert_eq!(parse_pid(Some(24i64.into())).unwrap(), Some(24));
+        assert_eq!(parse_pid(Some(0i64.into())).unwrap(), None);
+        assert_eq!(parse_pid(Some((-1i64).into())).unwrap(), None);
+        assert!(parse_pid(Some(1i64.into())).is_err());
+        assert!(parse_pid(None).is_err());
+        assert!(parse_pid(Some("24".into())).is_err());
+    }
+    #[test]
+    fn empty_or_incomplete_handshake_is_not_confirmed() {
+        let mut o = HandshakeOutcome {
+            mode: "classic_attach_detach".into(),
+            regions_prepared: 0,
+            pages_prepared: 0,
+            detached: true,
+        };
+        assert_eq!(classify_auto(&o), AutoOutcome::Classic);
+        o.mode = "txm_brk_f00d".into();
+        assert_eq!(classify_auto(&o), AutoOutcome::Unconfirmed);
+        o.pages_prepared = 4;
+        o.regions_prepared = 1;
+        assert_eq!(classify_auto(&o), AutoOutcome::Verified);
+        o.detached = false;
+        assert_eq!(classify_auto(&o), AutoOutcome::Unconfirmed);
+    }
+}

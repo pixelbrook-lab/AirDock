@@ -108,11 +108,20 @@ summary { cursor:pointer; color:var(--muted); font-weight:600; }
 .record-line input { width:auto; flex:0 0 auto; margin-top:5px; }
 .record-body { min-width:0; flex:1; overflow-wrap:anywhere; }
 #records-filter { width:auto; flex:1; }
+#smart-jit-count {font-weight:400; margin-left:.4em}
+#smart-jit-list strong,#smart-jit-guide strong,.smart-status,#smart-jit-values dd {overflow-wrap:anywhere}
+.smart-controls {margin:6px 0;gap:7px}
+.smart-controls select {width:auto;max-width:100%;flex:1 1 128px;padding:7px}
+.smart-controls .mini {min-height:38px}
+.smart-status.confirmed {color:var(--ok)}
+#smart-jit-guide {border:1px solid var(--line);padding:12px;margin:12px 0;border-radius:12px}
+#smart-jit-values dt {font-weight:600;font-size:.9rem}
+#smart-jit-values dd {margin:4px 0 10px;border-radius:8px;padding:9px;background:var(--bg);font-family:monospace;user-select:all;-webkit-user-select:all}
 </style>
 </head>
 <body>
 <main>
-  <h1>AirDock</h1>
+  <h1>AirDock <span class="muted" style="font-size:.9rem;font-weight:500">0.4.5</span></h1>
   <p class="sub">无线安装与自动续签，让 iPhone 和 iPad 应用持续可用。</p>
 
   <div class="banner bad" id="no-pairing" hidden>
@@ -183,6 +192,24 @@ summary { cursor:pointer; color:var(--muted); font-weight:600; }
       <div class="banner" id="job-status"></div>
       <pre class="log" id="job-log"></pre>
     </div>
+    <details class="advanced" id="smart-jit">
+      <summary>智能 JIT <span id="smart-jit-count" class="muted">全部关闭</span></summary>
+      <p class="muted">只处理已经打开的应用，不自动启动或重启。每款应用默认关闭，选择模式后点保存。</p>
+      <p class="muted"><strong>iPad 触发</strong> · 在“快捷指令”里设一次打开 App 时的自动化。日常不轮询。</p>
+      <p class="muted"><strong>路由器监测</strong> · 无需快捷指令。约每 12 秒查询一次，可能增加耗电。也可以配合 iPad 触发。</p>
+      <div id="smart-jit-warning" class="banner bad" hidden></div>
+      <p id="smart-jit-empty" class="muted">暂无受管应用，请先识别设备。</p>
+      <ul id="smart-jit-list" class="plain"></ul>
+      <div id="smart-jit-feedback" role="status" class="banner" hidden></div>
+      <section id="smart-jit-guide" hidden>
+        <div class="row"><strong class="grow" id="smart-jit-heading"></strong><button id="smart-jit-hide" class="mini" type="button">收起并清除</button></div>
+        <p class="muted">在 iPad 的“快捷指令”中，新建个人自动化 → App → 选中下方应用 → 已打开 → 立即运行。添加“获取 URL 内容”，方法选 POST，请求体选 JSON。</p>
+        <p class="muted">只向自己的路由器发送以下参数。首次运行可能需要允许网络访问。令牌仅显示本次，切勿分享。</p>
+        <dl id="smart-jit-values"></dl>
+        <p class="muted">不要再添加“打开 App”操作。关闭此应用的自动 JIT 会使专用令牌失效，不影响旧的一键启动指令。</p>
+      </section>
+      <p class="muted">若应用需要在启动前激活，请继续使用原来的一键启动方式。设备忙或暂时离线时会短时重试，收到请求不代表已激活。</p>
+    </details>
     <details class="advanced"><summary>远程 JIT 与 iPad 快捷指令</summary>
       <p class="muted" id="jit-ddi-status">正在读取开发者镜像状态…</p>
       <div class="row">
@@ -193,6 +220,7 @@ summary { cursor:pointer; color:var(--muted); font-weight:600; }
         <div id="jit-token-text"></div>
         <pre class="log" id="jit-shortcut-guide"></pre>
       </div>
+      <p class="muted">以下是一键启动方式，可能重启已有进程。请勿用作“打开 App”自动化。要自动触发，请使用上面的“智能 JIT”。</p>
       <p class="muted">在 iPad 快捷指令中添加「获取 URL 内容」→ 方法选 POST、请求头填 <code>X-Jit-Token</code>、请求体选 JSON 填 <code>bundle_id</code>，即可点击桌面图标自动无感启用远程 TXM JIT（仅限家中局域网或 WireGuard）。</p>
     </details>
   <div class="renew-settings">
@@ -224,6 +252,7 @@ summary { cursor:pointer; color:var(--muted); font-weight:600; }
       <label for="ipa-file">选择 IPA 文件</label>
       <input id="ipa-file" type="file" accept=".ipa" class="file-input"><span class="muted">支持选择或拖入 IPA 文件</span>
     </div>
+    <label class="check"><input type="checkbox" id="install-jit" autocomplete="off"> 安装成功后开启路由器 JIT 监测（默认关闭，可能增加耗电）</label>
     <p id="upload-feedback" class="muted" role="status"></p><details style="margin-top:12px"><summary>发布信息（可选）</summary><textarea id="release-info" maxlength="1024" rows="3" style="width:100%;font:inherit;background:var(--bg);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px"></textarea></details>
     <button id="upload-resume" type="button" hidden>继续上传</button>
     <button id="upload-cancel" type="button" hidden>取消上传</button>
@@ -361,6 +390,104 @@ function renderRenewalJob(job) {
 
 }
 
+let smartSaving=false, smartGeneration=0;
+const ruleKey=(d,b)=>d+'|'+b;
+function clearJitGuide(){
+  $('smart-jit-values').replaceChildren();
+  $('smart-jit-guide').hidden=true;
+  delete $('smart-jit-guide').dataset.key;
+}
+function jitGuide(info,name,device,bundle){
+  clearJitGuide();
+  $('smart-jit-heading').textContent=name+' · 自动化参数';
+  const box=$('smart-jit-values');
+  for(const [key,val] of [['URL',info.endpoint],['请求头 · X-AirDock-Auto-Token',info.token],['JSON 文本字段 · bundle_id',bundle]]){
+    const dt=document.createElement('dt'),dd=document.createElement('dd');
+    dt.textContent=key;dd.textContent=val;box.append(dt,dd);
+  }
+  $('smart-jit-guide').dataset.key=ruleKey(device,bundle);
+  $('smart-jit-guide').hidden=false;
+  $('smart-jit-guide').scrollIntoView({block:'nearest'});
+}
+async function changeSmartJit(row,token){
+  if(smartSaving)return;
+  const {device,bundle,name,mode,hasToken}=row.dataset,select=row.querySelector('select');
+  const next=select.value;
+  if(token&&hasToken==='true'&&!confirm('重新生成后，只有此应用旧的自动化令牌会失效。继续吗？'))return;
+  if(!token&&next==='monitor'&&mode!=='monitor'&&!confirm('允许路由器定期检查 '+name+' 的进程，并在发现新进程时自动尝试激活 JIT？这可能增加耗电。'))return;
+  if(!token&&next==='off'&&hasToken==='true'&&!confirm('关闭后这款应用的自动化令牌将失效。继续吗？'))return;
+  smartSaving=true;smartGeneration++;
+  const payload={device_id:device,bundle_id:bundle};
+  if(token)payload.issue_token=true;else payload.mode=next;
+  row.querySelectorAll('button,select').forEach(el=>el.disabled=true);
+  try{
+    const response=await api('/api/jit/auto-settings',payload);
+    if(!response.ok)throw new Error('未收到设置确认，请重新检查');
+    if(token){
+      jitGuide(response,name,device,bundle);
+      banner('smart-jit-feedback','已生成仅适用于 '+name+' 的自动化参数。','good');
+    }else{
+      delete select.dataset.dirty;
+      if(next==='off'&&$('smart-jit-guide').dataset.key===ruleKey(device,bundle))clearJitGuide();
+      banner('smart-jit-feedback',name+(next==='off'?' 已关闭智能 JIT':next==='monitor'?' 已开启路由器监测':' 已启用 iPad 触发，请配置快捷指令自动化'),'good');
+    }
+  }catch(e){banner('smart-jit-feedback',e.message,'bad');}
+  finally{smartSaving=false;smartGeneration++;await refresh();}
+}
+function renderSmartJit(s){
+  if(smartSaving)return;
+  const auto=s.jit?.automation||{},rules=auto.rules||[],list=$('smart-jit-list');
+  const available=new Map(),existing=new Map([...list.children].map(n=>[n.dataset.key,n]));
+  const devices=s.manager?.devices||[];
+  for(const d of devices){
+    const apps=d.id===s.manager.config.default_device_id?s.apps:s.automation?.device_states?.[d.id]?.apps||[];
+    for(const app of apps)available.set(ruleKey(d.id,app.bundle),{device:d.id,bundle:app.bundle,name:app.label||app.bundle,deviceName:d.name,valid:app.status==='valid'&&app.expires_at>s.now});
+  }
+  for(const r of rules){
+    const k=ruleKey(r.device_id,r.bundle_id);
+    if(!available.has(k))available.set(k,{device:r.device_id,bundle:r.bundle_id,name:r.bundle_id,valid:false});
+  }
+  const enabled=new Map(rules.map(r=>[ruleKey(r.device_id,r.bundle_id),r]));
+  const guideKey=$('smart-jit-guide').dataset.key;
+  if(guideKey&&!enabled.get(guideKey)?.token_configured)clearJitGuide();
+  $('smart-jit-empty').hidden=available.size>0;
+  $('smart-jit-count').textContent=rules.length?'已开启 '+rules.length+' 款':'全部关闭';
+  banner('smart-jit-warning',auto.warning||'','bad');
+  for(const [key,item] of available){
+    const r=enabled.get(key),mode=r?.mode||'off';
+    let row=existing.get(key);existing.delete(key);
+    if(!row){
+      row=document.createElement('li');row.dataset.key=key;
+      const label=document.createElement('strong'),select=document.createElement('select');
+      for(const [v,t] of [['off','关闭'],['shortcut','iPad 触发'],['monitor','路由器监测']])select.add(new Option(t,v));
+      const save=document.createElement('button'),generate=document.createElement('button');
+      save.type=generate.type='button';save.className='mini';generate.className='mini';
+      save.textContent='保存';save.onclick=()=>changeSmartJit(row,false);generate.onclick=()=>changeSmartJit(row,true);
+      select.onchange=()=>{select.dataset.dirty='1';save.disabled=select.value===row.dataset.mode;generate.disabled=!save.disabled;};
+      row.append(label,div('row smart-controls',select,save,generate),div('muted smart-status'));
+      list.append(row);
+    }
+    const label=row.querySelector('strong'),select=row.querySelector('select'),[save,generate]=row.querySelectorAll('button');
+    label.textContent=item.name+(devices.length>1?' · '+(item.deviceName||'设备未登记'):'');
+    Object.assign(row.dataset,{name:item.name,device:item.device,bundle:item.bundle,mode,hasToken:String(!!r?.token_configured)});
+    select.setAttribute('aria-label',label.textContent+' 的智能 JIT 模式');
+    if(!select.dataset.dirty || (!item.valid && select.value!=='off'))select.value=mode;
+    select.disabled=(!item.valid||!!auto.warning)&&!r;
+    for(const opt of select.options)opt.disabled=opt.value!=='off'&&!item.valid;
+    save.disabled=select.disabled||select.value===mode||(!item.valid&&select.value!=='off');
+    generate.hidden=!r||!item.valid;
+    generate.disabled=select.disabled||select.value!==mode;
+    generate.textContent=r?.token_configured?'重置自动化参数':'生成自动化参数';
+    const status=row.querySelector('.smart-status');
+    status.textContent=!item.valid?'等待核验安装状态与签名':r?
+      (r.message+(r.pid?' · PID '+r.pid:'')+(r.retries?' · 重试 '+r.retries+'/3':'')+' · '+stamp(r.updated)):'已关闭';
+    status.classList.toggle('confirmed',r?.status==='verified'&&item.valid);
+  }
+  for(const row of existing.values())row.remove();
+}
+$('smart-jit-hide').onclick=clearJitGuide;
+window.addEventListener('pagehide',clearJitGuide);
+
 function render(s) {
   state=s;
   renderManager(s.manager);
@@ -394,6 +521,7 @@ function render(s) {
   const ul = $("apps");
   ul.replaceChildren();
   const canJit = p.reachable !== false && !s.busy;
+  const jitByBundle=new Map((s.jit?.automation?.rules||[]).filter(r=>r.device_id===s.manager?.config?.default_device_id).map(r=>[r.bundle_id,r]));
   const issues = s.apps.filter(a => !Number.isFinite(a.expires_at)).length;
   $('managed-count').textContent=s.apps.length ? '已管理 '+s.apps.length+' 款 · '+issues+' 款需处理' : '';
   banner('coverage-warning', issues ? '检测到 '+issues+' 款应用缺少描述文件或暂时无法核验。常规续签会跳过这些应用，请单独处理。' : '', 'bad');
@@ -422,8 +550,12 @@ function render(s) {
       jitBtn.onclick=()=>launchJit(a.bundle,a.label);head.append(jitBtn);
     }
     const count=a.members?.length>1?' · 含 '+(a.members.length-1)+' 个扩展':'';
-    ul.append(li(a.level,head,div('muted',span(remaining(a.expires_at,s.now),'when'),document.createTextNode(' · '+stamp(a.expires_at)+count)),bar));
+    const item=li(a.level,head,div('muted',span(remaining(a.expires_at,s.now),'when'),document.createTextNode(' · '+stamp(a.expires_at)+count)),bar);
+    const active=jitByBundle.get(a.bundle);
+    if(active)item.append(div('muted smart-status',span('智能 JIT · '+active.message)));
+    ul.append(item);
   });
+  renderSmartJit(s);
   const jit = s.jit || {};
   $("jit-ddi-status").textContent =
     (jit.ddi_ready ? "开发者镜像（Cryptex DDI）已就绪" : "尚未缓存开发者镜像（iPadOS 26.4+ / 27 首次挂载需先拉取）") +
@@ -478,15 +610,18 @@ async function refresh() {
   clearTimeout(timer);
   let fast = false;
   try {
-    render(await api("/api/state"));
-    fast = state.busy || state.phone.checking || state.login.phase === "working" ||
+    const generation=smartGeneration;
+    const result=await api("/api/state");
+    if(generation!==smartGeneration)return;
+    render(result);
+    fast = state.jit?.automation?.rules?.some(r=>r.pending||r.checking) || state.busy || state.phone.checking || state.login.phase === "working" ||
            state.login.phase === "needs_code" || state.job.running;
   } catch (e) {
     $("phone-pill").textContent = "服务暂不可访问";
     $("phone-pill").className = "pill bad";
     banner("phone-error", "无法连接服务器：" + e.message, "bad");
   }
-  timer = setTimeout(refresh, fast ? 1500 : 15000);
+  timer = setTimeout(refresh, fast ? 1500 : ($("smart-jit").open && state?.jit?.automation?.rules?.length ? 5000 : 15000));
 }
 
 async function act(fn, errId) {
@@ -567,6 +702,7 @@ async function startRenew(mode,bundle) {
 $("btn-due").onclick = () => startRenew("due");
 $("btn-all").onclick = () => startRenew("now");
 async function launchJit(bundleId, label) {
+  if(!confirm('手动启动 '+label+' 可能会重启现有进程，未保存的进度可能丢失。继续吗？'))return;
   banner("jit-feedback", `正在为 ${label || bundleId} 建立远程 TXM JIT 握手，请保持设备解锁…`, "");
   try {
     const r = await api("/api/jit/launch", { bundle_id: bundleId });
@@ -777,6 +913,7 @@ function showUploadResume(){
   $('upload-resume').hidden=!pendingUpload;
   $('upload-cancel').hidden=!pendingUpload && !uploadId;
   $('ipa-file').disabled=!!pendingUpload || !!uploadId;
+  $('install-jit').disabled=!!pendingUpload || !!uploadId;
 }
 async function sendChunk(fn){
   for(let n=0;n<4;n++){
@@ -793,7 +930,7 @@ async function sendChunk(fn){
 }
 async function uploadIPA(file,resume=false){
   if(!file||uploadId||uploadStarting||(!resume && pendingUpload))return;
-  uploadStarting=true;uploadCancelled=false;$('ipa-file').disabled=true;$('upload-resume').hidden=true;
+  uploadStarting=true;uploadCancelled=false;$('install-jit').disabled=true;$('ipa-file').disabled=true;$('upload-resume').hidden=true;
   let task,finishing=false;
   try{
     if(resume){
@@ -802,7 +939,10 @@ async function uploadIPA(file,resume=false){
     }else{
       const device_ids=[...$('install-targets').querySelectorAll('input:checked')].map(x=>x.value);
       if(!device_ids.length)throw new Error('请先选择安装目标设备');
-      const p=await api('/api/manager/preflight',{filename:file.name,size:file.size,release_info:$('release-info').value,device_ids});
+      const monitor_jit=$('install-jit').checked;
+      if(monitor_jit&&!confirm('安装核验通过后，允许路由器定期监测本次所选设备上的该应用并自动请求 JIT？'))return;
+      const p=await api('/api/manager/preflight',{filename:file.name,size:file.size,release_info:$('release-info').value,device_ids,monitor_jit});
+      $('install-jit').checked=false;
       const a=p.automation;
       task={file,auto:a,id:a.job.id,offset:0,stream:!!a.upload_ticket};
     }

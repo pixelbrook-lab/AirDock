@@ -6,6 +6,15 @@ AirDock 是一个跑在 OpenWrt / iStoreOS 软路由上的轻量工具，用来�
 
 平时不必让电脑开机。配对设备通过家中 Wi-Fi 或 WireGuard 可达时，路由器会按应用检查签名期限。安装和续签需要可用的 Apple 账户、网络及设备连接。
 
+## 0.4.5 智能 JIT
+
+在「应用与自动续签 → 智能 JIT」里按应用选择模式。**默认全部关闭**，开启后可以从原应用图标进入。
+
+- 选「路由器监测」并保存，路由器会定期检查指定应用是否出现了新进程，无需配置快捷指令。可能增加设备耗电。
+- 选「iPad 触发」并保存，用页面生成的参数配置一次「打开 App 时」自动化。仅在收到触发后检查，不后台轮询 JIT。
+
+自动模式不会重新启动应用，同一进程不会反复激活。若应用需要启动前完成激活，保留原一键启动方式。详见[智能 JIT 设置与兼容性说明](docs/DEPLOYMENT.md#smart-jit)。
+
 ## 0.4.4 升级提示
 
 - **先检查应用清单。** 打开「服务 → AirDock → 应用与自动续签」，确认每款应用的到期时间。主程序有扩展时，页面显示最早到期的时间。
@@ -42,7 +51,7 @@ AirDock 是一个跑在 OpenWrt / iStoreOS 软路由上的轻量工具，用来�
 到 [Releases](https://github.com/pixelbrook-lab/AirDock/releases) 下载 `luci-app-airdock_<版本>_x86_64.ipk`，传到软路由后安装：
 
 ```sh
-opkg install ./luci-app-airdock_0.4.4-1_x86_64.ipk
+opkg install ./luci-app-airdock_0.4.5-1_x86_64.ipk
 ```
 
 装完后，安装脚本会自动生成一个随机管理密码（存放在 `/etc/airdock/credentials.json`，仅限本机 LuCI 代理访问），并自动配好 `uhttpd` 的大文件上传路径。

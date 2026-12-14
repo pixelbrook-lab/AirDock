@@ -6,6 +6,10 @@ AirDock is a small, single-binary daemon for x86_64 OpenWrt / iStoreOS routers. 
 
 Your PC or Mac does not need to stay on. Once paired, the router handles renewals automatically whenever your device is on your home Wi-Fi or WireGuard VPN.
 
+## Smart JIT in 0.4.5
+
+Off by default. Choose router monitoring or a Shortcuts “App Is Opened” trigger for each managed app. Smart JIT checks the existing process and never force-restarts an app. For software requiring activation before launch, keep using the manual shortcut. See [setup and compatibility](docs/DEPLOYMENT.en.md#smart-jit).
+
 ## Upgrading to 0.4.4
 
 Check the managed app list in LuCI after upgrading. A missing provisioning profile stays visible if the installation was previously verified. Use the affected app's repair button to request its missing profile. The operation checks the device, team, installed version, existing certificate and required entitlements. It preserves installed apps and other profiles.
@@ -40,7 +44,7 @@ For a plain-language walkthrough—including step-by-step instructions to build 
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases) and install it on your router:
 
 ```sh
-opkg install ./luci-app-airdock_0.4.4-1_x86_64.ipk
+opkg install ./luci-app-airdock_0.4.5-1_x86_64.ipk
 ```
 
 On a fresh router, the post-install script generates a random PIN in `/etc/airdock/credentials.json` (`0600`, bound to `127.0.0.1` for LuCI proxy access) and adds the `/airdock-stream` streaming upload prefix to `uhttpd`.

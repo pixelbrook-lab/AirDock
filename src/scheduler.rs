@@ -825,6 +825,7 @@ impl PresenceScheduler {
             if current.id != target.id {
                 return Err("device_identity_mismatch".into());
             }
+            self.queue.auto_jit.network_seen(&target.id);
             let (due, message) = renewal_decision(&rule, &state, now);
             let apps = state["apps"].as_array().cloned().unwrap_or_default();
             let unavailable = inspection["unparsed_profiles"].as_u64().unwrap_or(0);

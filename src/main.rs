@@ -21,6 +21,7 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 mod adi_local;
 mod app_groups;
 mod apple;
+mod auto_jit;
 mod backups;
 mod config;
 mod daemon;
@@ -47,7 +48,7 @@ use phone::dbg;
 
 const PAIRING_FILE: &str = "rp-pairing.plist";
 
-const USAGE: &str = "usage: airdock <daemon|phone|pair-usb|login|apps|app-id-quota|renew|jit-launch|ddi-fetch|\
+const USAGE: &str = "usage: airdock <daemon|phone|pair-usb|login|apps|app-id-quota|renew|jit-status|jit-launch|ddi-fetch|\
                      profile-remove|profile-restore|profile-cleanup-restore|serve|version> [options]";
 
 /// `profile-remove` 备份移除前描述文件的目录（兼容原目录名）。
@@ -554,6 +555,25 @@ async fn async_main() -> Result<(), String> {
             let runtime_ov = opt("--adi-runtime").map(PathBuf::from);
             let cfg = config::load_daemon_config(bind_ov, data_ov, runtime_ov)?;
             daemon::run(cfg).await
+        }
+        "jit-status" => {
+            // Read-only diagnostics: explicit device, existing developer services only.
+            let id=args.first().ok_or("jit-status <bundle> --phone <address>")?;
+            jit::validate_bundle_id(id)?;
+            let addr=phone_addr(opt("--phone"))?.ok_or("missing device address")?;
+            let opts=phone::ConnectOptions::from_env();
+            let udid=opts.expected_udid.as_deref().ok_or("AIRDOCK_EXPECTED_UDID is required")?;
+            let team=apple::read_account(Path::new(".")).and_then(|a|a.team_id).ok_or("missing team")?;
+            let db=inventory::Inventory::read(Path::new("."))?;
+            let record=db.find(udid,&team,id).ok_or("unmanaged application")?;
+            let _guard=device_lock::acquire()?;
+            tokio::time::timeout(std::time::Duration::from_secs(18),async{
+                let mut session=jit::ExistingSession::connect(vec![(addr,opts)],None).await?;
+                session.check_application(record).await?;
+                let pid=session.running_pid(id).await?;
+                println!("{}",serde_json::json!({"eligible":true,"running":pid.is_some(),"activated":false}));
+                Ok::<(),String>(())
+            }).await.map_err(|_|"probe timeout")?
         }
         "inspect-device" => manager::report_result(manager::inspect_device(phone_addr(opt("--phone"))?).await),
         "renew-device" => manager::report_result(manager::renew_device(phone_addr(opt("--phone"))?).await),

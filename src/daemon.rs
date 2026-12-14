@@ -102,6 +102,7 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
         cfg.phone,
     );
     scheduler.spawn_workers();
+    queue.auto_jit.spawn(queue.clone(), cfg.ddi_dir.clone());
 
     let events = RouterEvents::new();
     let sched_ev = scheduler.clone();
@@ -146,6 +147,8 @@ pub async fn run(cfg: DaemonConfig) -> Result<(), String> {
         .route("/api/jit/launch", post(handle_jit_launch))
         .route("/api/jit/ddi-fetch", post(handle_jit_ddi_fetch))
         .route("/api/jit/token", post(handle_jit_token))
+        .route("/api/jit/auto-settings", post(handle_auto_settings))
+        .route("/api/jit/auto", post(handle_auto_open))
         .merge(stream_router)
         .layer(middleware::from_fn_with_state(state.clone(), auth_guard))
         .with_state(state.clone());
@@ -231,7 +234,7 @@ fn extract_stream_chunk_job_id(path: &str) -> Option<&str> {
     }
 }
 
-async fn auth_guard(State(st): State<Arc<DaemonState>>, req: Request, next: Next) -> Response {
+async fn auth_guard(State(st): State<Arc<DaemonState>>, mut req: Request, next: Next) -> Response {
     let stream_job_id = if req.method() == Method::PUT {
         extract_stream_chunk_job_id(req.uri().path()).map(str::to_string)
     } else {
@@ -249,7 +252,29 @@ async fn auth_guard(State(st): State<Arc<DaemonState>>, req: Request, next: Next
         None
     };
 
-    if let Some(job_id) = stream_job_id {
+    if req.method() == Method::POST && req.uri().path() == "/api/jit/auto" {
+        let allowed = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .is_some_and(|ci| is_private_or_vpn_ip(ci.0.ip()));
+        if !allowed {
+            return (StatusCode::FORBIDDEN, "LAN or VPN required").into_response();
+        }
+        let grant = req
+            .headers()
+            .get("x-airdock-auto-token")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| st.queue.auto_jit.authorize(s.trim()));
+        let Some(grant) = grant else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({"error":"自动化令牌无效或已关闭"})),
+            )
+                .into_response();
+        };
+        req.extensions_mut().insert(grant);
+    } else if let Some(job_id) = stream_job_id {
         // 二进制流式分片走绑定单次 Job 的一次性 Upload Ticket，无需暴露 Basic 密码至反代流
         let ticket = req
             .headers()
@@ -474,7 +499,11 @@ async fn handle_state(State(st): State<Arc<DaemonState>>) -> Json<Value> {
     };
 
     let activity_busy = st.queue.activity_lock.try_lock().is_err();
-    let jit_running = st.jit_busy.load(Ordering::SeqCst);
+    let automation_jit = st.queue.auto_jit.snapshot();
+    let jit_running = st.jit_busy.load(Ordering::SeqCst)
+        || automation_jit["rules"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|r| r["status"] == "activating"));
     let busy = st.login_busy.load(Ordering::SeqCst)
         || jit_running
         || manager
@@ -522,6 +551,7 @@ async fn handle_state(State(st): State<Arc<DaemonState>>) -> Json<Value> {
             "ddi_ready": jit::is_cryptex_ddi_ready(&st.cfg.ddi_dir),
             "ddi_dir": st.cfg.ddi_dir.join("cryptex").to_string_lossy(),
             "token_configured": jit_token_configured,
+            "automation": automation_jit,
             "running": jit_running,
             "last": jit_last,
             "endpoint": format!("http://{}/api/jit/launch", st.cfg.bind),
@@ -640,6 +670,102 @@ async fn handle_network_action(
     match st.scheduler.network_action(&full, &body).await {
         Ok(val) => (StatusCode::OK, Json(json!({"ok": true, "automation": val}))),
         Err(e) => (StatusCode::BAD_REQUEST, Json(json!({"error": e.message}))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoSettings {
+    device_id: String,
+    bundle_id: String,
+    mode: Option<crate::auto_jit::Mode>,
+    #[serde(default)]
+    issue_token: bool,
+}
+fn set_automation(st: &DaemonState, body: AutoSettings) -> Result<Value, String> {
+    use crate::auto_jit::{Key, Mode};
+    let key = Key::new(&body.device_id, &body.bundle_id);
+    let auto = &st.queue.auto_jit;
+    if body.mode == Some(Mode::Off) && !body.issue_token {
+        auto.configure(key, "", Mode::Off)?;
+        return Ok(json!({"ok":true}));
+    }
+    let device = st
+        .queue
+        .devices_snapshot()
+        .into_iter()
+        .find(|d| d.id == body.device_id)
+        .ok_or("未找到已登记设备")?;
+    let team = apple::read_account(&st.cfg.data_dir)
+        .and_then(|a| a.team_id)
+        .ok_or("请先登录签名账户")?;
+    let db = crate::inventory::Inventory::read(&st.cfg.data_dir)?;
+    let record = db
+        .find(&device.udid, &team, &body.bundle_id)
+        .ok_or("必须选择当前账户的已核验应用")?;
+    let present = st
+        .scheduler
+        .device_states_map()
+        .get(&device.id)
+        .and_then(|v| v["apps"].as_array())
+        .is_some_and(|a| {
+            a.iter().any(|r| {
+                r["bundle"] == body.bundle_id
+                    && r["status"] == "valid"
+                    && r["expires_at"].as_u64().is_some_and(|t| t > now_secs())
+            })
+        });
+    if !present || record.build.is_empty() || record.version.is_empty() {
+        return Err("请先检查设备，确认应用已安装且签名有效".into());
+    }
+    if body.issue_token {
+        if body.mode.is_some() {
+            return Err("请单独生成自动化令牌".into());
+        }
+        if st.cfg.bind.ip().is_loopback()
+            || st.cfg.bind.ip().is_unspecified()
+            || !is_private_or_vpn_ip(st.cfg.bind.ip())
+        {
+            return Err(
+                "需使用可从 iPad 访问的路由器内网地址。仅本机监听时可选择路由器监测。".into(),
+            );
+        }
+        let token = auto.issue(&key, &team)?;
+        return Ok(
+            json!({"ok":true,"token":token,"endpoint":format!("http://{}/api/jit/auto",st.cfg.bind)}),
+        );
+    }
+    auto.configure(key, &team, body.mode.ok_or("请选择智能 JIT 模式")?)?;
+    Ok(json!({"ok":true}))
+}
+
+async fn handle_auto_settings(
+    State(st): State<Arc<DaemonState>>,
+    Json(body): Json<AutoSettings>,
+) -> (StatusCode, Json<Value>) {
+    match set_automation(&st, body) {
+        Ok(data) => (StatusCode::OK, Json(data)),
+        Err(msg) => (StatusCode::BAD_REQUEST, Json(json!({"error":msg}))),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AutoOpen {
+    bundle_id: String,
+}
+
+async fn handle_auto_open(
+    State(st): State<Arc<DaemonState>>,
+    axum::Extension(grant): axum::Extension<crate::auto_jit::Grant>,
+    Json(body): Json<AutoOpen>,
+) -> (StatusCode, Json<Value>) {
+    match st.queue.auto_jit.trigger(&grant, &body.bundle_id) {
+        Ok(queued) => (
+            StatusCode::ACCEPTED,
+            Json(json!({"ok":true,"queued":queued,"status":if queued{"queued"}else{"coalesced"}})),
+        ),
+        Err(msg) => (StatusCode::FORBIDDEN, Json(json!({"error":msg}))),
     }
 }
 
@@ -776,6 +902,18 @@ async fn handle_jit_launch(
     .unwrap_or_else(|_| Err("远程 JIT 执行线程异常退出".to_string()));
     match jit_res {
         Ok(res) => {
+            st.queue.auto_jit.manual_result(
+                &dev_id,
+                &res.bundle_id,
+                res.pid,
+                if !res.detached {
+                    "unconfirmed"
+                } else if res.pages_prepared > 0 {
+                    "verified"
+                } else {
+                    "classic"
+                },
+            );
             let val = serde_json::to_value(&res).unwrap_or_else(|_| json!({}));
             *st.jit_last.lock().unwrap_or_else(|e| e.into_inner()) = Some(json!({
                 "ok": true,
@@ -1074,9 +1212,7 @@ mod tests {
         assert!(is_private_or_vpn_ip(
             "192.168.1.42".parse::<IpAddr>().unwrap()
         ));
-        assert!(is_private_or_vpn_ip(
-            "10.0.0.42".parse::<IpAddr>().unwrap()
-        ));
+        assert!(is_private_or_vpn_ip("10.0.0.42".parse::<IpAddr>().unwrap()));
         assert!(is_private_or_vpn_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
         assert!(!is_private_or_vpn_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
         assert!(const_time_eq("secret-token-1234", "secret-token-1234"));

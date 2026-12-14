@@ -33,16 +33,16 @@ jobs:
           file target/x86_64-unknown-linux-musl/release/airdock
           python3 packaging/build_ipk.py \
             --binary target/x86_64-unknown-linux-musl/release/airdock \
-            --version 0.4.4-1 \
+            --version 0.4.5-1 \
             --arch x86_64 \
-            --out release/luci-app-airdock_0.4.4-1_x86_64.ipk
+            --out release/luci-app-airdock_0.4.5-1_x86_64.ipk
       - name: Verify IPK contents, embedded UI and static ELF
         run: |
-          python3 tests/verify_ipk.py release/luci-app-airdock_0.4.4-1_x86_64.ipk target/x86_64-unknown-linux-musl/release/airdock
+          python3 tests/verify_ipk.py release/luci-app-airdock_0.4.5-1_x86_64.ipk target/x86_64-unknown-linux-musl/release/airdock
       - uses: actions/upload-artifact@v4
         with:
           name: luci-app-airdock-x86_64
           path: |
             target/x86_64-unknown-linux-musl/release/airdock
-            release/luci-app-airdock_0.4.4-1_x86_64.ipk
+            release/luci-app-airdock_0.4.5-1_x86_64.ipk
           retention-days: 30

@@ -4,6 +4,18 @@
 
 This guide walks through setting up AirDock on a brand-new x86_64 OpenWrt / iStoreOS router from scratch, choosing an Anisette backend, and—if you want a fully self-contained router—building the optional local `/opt/akadi-vm` runtime step by step.
 
+<a id="smart-jit"></a>
+
+## Smart JIT in 0.4.5
+
+Smart JIT is off for every app on first upgrade. In the AirDock dashboard, expand 智能 JIT under the app list, select a mode for a specific paired device and app, then save. The automatic path only works on an existing, verified app process. It never launches, terminates or restarts the app.
+
+- **Router monitoring (路由器监测)** works with the original app icon and needs no shortcut. It checks selected bundles about every 12 seconds while waiting and every 20 seconds after a process has been handled. Checks back off when offline. Monitoring may increase battery use.
+- **Shortcut trigger (iPad 触发)** uses no periodic JIT polling. Save the mode and generate automation parameters. In Shortcuts, create a personal automation for one app, choose “Is Opened” and “Run Immediately”. Add “Get Contents of URL”, use the generated URL, POST, the `X-AirDock-Auto-Token` header and a JSON string field named `bundle_id`. Copy the exact bundle ID from AirDock. Allow local network access if prompted. Never add an “Open App” step or use the manual launch endpoint in this automation.
+- Both modes can use the shortcut. The callback `POST /api/jit/auto` requires a token scoped to one device and app on a trusted LAN or WireGuard connection. The token appears only once. Disabling the rule revokes it. Keep the endpoint private. HTTP 202 means queued or coalesced. A request is retained for up to 75 seconds with at most three preflight retries, plus waiting for a busy device. If offline before the request reaches the router, reopen the app when connected or use monitoring.
+- A valid development profile, developer mode, pairing, developer services and the correct device image are required. The UI distinguishes a confirmed handshake, a classic attach and detach, and an uncertain result. An uncertain attempt is never repeated automatically on the same running PID. Apps requiring JIT before startup may still need the original one-tap launcher.
+- The upload form has an optional, unchecked monitor setting. It applies only after the installation and version checks succeed. Keep the private settings file `manager/auto-jit.json` in your active data directory when upgrading.
+
 <a id="upgrade-044"></a>
 
 ## Upgrading an existing router to 0.4.4
@@ -30,7 +42,7 @@ This guide walks through setting up AirDock on a brand-new x86_64 OpenWrt / iSto
 Download `luci-app-airdock_<version>_x86_64.ipk` from [Releases](https://github.com/pixelbrook-lab/AirDock/releases), copy it to `/tmp` on your router, and install it over SSH:
 
 ```sh
-opkg install /tmp/luci-app-airdock_0.4.4-1_x86_64.ipk
+opkg install /tmp/luci-app-airdock_0.4.5-1_x86_64.ipk
 ```
 
 The post-install script handles three things for you:

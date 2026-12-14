@@ -26,6 +26,7 @@ function proxy(...)
         ['/api/manager/backups/clock-confirm'] = true,
         ['/api/manager/records-delete'] = true, ['/api/manager/settings'] = true,
         ['/api/manager/ack'] = true, ['/api/network/scan'] = true, ['/api/network/select'] = true,
+        ['/api/jit/auto-settings'] = true,
         ['/api/jit/launch'] = true, ['/api/jit/ddi-fetch'] = true, ['/api/jit/token'] = true
     }
     local function fail(code, text)

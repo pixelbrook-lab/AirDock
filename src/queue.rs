@@ -556,6 +556,7 @@ pub struct InstallQueue {
     file: PathBuf,
     activities_file: PathBuf,
     pub backups: Arc<ProfileBackups>,
+    pub auto_jit: Arc<crate::auto_jit::AutoJit>,
     pub activity_lock: Arc<tokio::sync::Mutex<()>>,
     pub wake: Arc<Notify>,
     inner: Mutex<QueueInner>,
@@ -619,6 +620,7 @@ impl InstallQueue {
             );
         }
         let me = Arc::new(Self {
+            auto_jit: crate::auto_jit::AutoJit::open(data_dir),
             data_dir: data_dir.to_path_buf(),
             root,
             temp,
@@ -1248,6 +1250,7 @@ impl InstallQueue {
             "device_name": g.config.default_device_name,
             "account_ref": "saved-default",
             "release_info": release,
+            "monitor_jit":body["monitor_jit"].as_bool().unwrap_or(false),
         });
         if !targets.is_empty() {
             let first = &targets[0];
@@ -2284,6 +2287,33 @@ impl InstallQueue {
                                 &format!("安装已完成，受管应用台账待重试：{e}"),
                                 Some(&job_id),
                             );
+                        }
+                        // Only a checked box on this job can opt a newly verified app in.
+                        if g.jobs[idx]["monitor_jit"] == true {
+                            let id = g.jobs[idx]["target"]["id"].as_str().unwrap_or("");
+                            let verified = installed["app"]["bundle_id"].as_str().unwrap_or("");
+                            let same = g
+                                .config
+                                .devices
+                                .iter()
+                                .any(|d| d.id == id && device["udid"] == d.udid);
+                            if !same
+                                || verified.is_empty()
+                                || self
+                                    .auto_jit
+                                    .configure(
+                                        crate::auto_jit::Key::new(id, verified),
+                                        &team_id,
+                                        crate::auto_jit::Mode::Monitor,
+                                    )
+                                    .is_err()
+                            {
+                                push_notice(
+                                    &mut g.notices,
+                                    "安装已完成，未能启用自动 JIT，请在应用清单中设置",
+                                    Some(&job_id),
+                                );
+                            }
                         }
                         g.config.retry_after = 0.0;
                         let note = if g.config.devices.iter().any(|d| device["udid"] == d.udid) {
